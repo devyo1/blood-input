@@ -5,6 +5,7 @@
 // The window checks need a window manager and xclip:
 //   xvfb-run -a sh -c "openbox & sleep 2; ./live windows"
 #define _GNU_SOURCE
+#include <sys/wait.h>
 #include <X11/Xlib.h>
 #include <X11/Xatom.h>
 #include <X11/Xutil.h>
@@ -185,6 +186,11 @@ static void check_text(void) {
             got++;
         }
     }
+    // Typing ends by giving back the keys it borrowed, which would spoil whatever is typed next.
+    int typed = -1;
+    waitpid(child, &typed, 0);
+    if (got != 9) printf("      only %zu characters came\n", got);
+    CHECK("typing succeeded", typed == 0);
     CHECK("window received the text exactly", got == 9 && right == 9);
     CHECK("invalid UTF-8 refused", blood_input_text((const uint8_t *)"a\xFF", 2) == BLOOD_INPUT_INVALID);
 

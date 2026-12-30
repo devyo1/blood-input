@@ -51,7 +51,7 @@ jobs:
           export ASAN_OPTIONS=detect_leaks=0
           status=0
           timeout 60 xvfb-run -a ./live || status=1
-          timeout 90 xvfb-run -a sh -c 'for i in $(seq 25); do ./live text || exit 1; done' || status=1
+          timeout 90 xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" sh -c 'for i in $(seq 25); do ./live text || exit 1; done' || status=1
           timeout 60 xvfb-run -a sh -c 'openbox & sleep 2; ./live windows' || status=1
           exit $status
       - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.28
