@@ -1,0 +1,21 @@
+/// Lists the open windows, front to back, or brings one to the front.
+/// Usage: blood run examples.apps.main [-- part of a title or program name]
+namespace examples.apps
+
+pub fn main() -> u8 fails { input.Error, std.sys.IoError } {
+    provide { std.sys.Host, input.Native, input.Desktop.Live } {
+        let args = std.os.args()
+        if args.is_empty() {
+            for window in input.Desktop.windows()? {
+                std.sys.Stdio.write_out("${window.program}: ${window.title}\n")?
+            }
+            return 0
+        }
+        let .Some(window) = input.find_window(args[0])? else {
+            std.sys.Stdio.eprintln("no window matches ${args[0]}")
+            return 1
+        }
+        input.Desktop.focus(window.id)?
+        0
+    }
+}

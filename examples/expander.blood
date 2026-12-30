@@ -1,0 +1,28 @@
+/// A text expander: type :date or :shrug in any program and it's replaced. Ctrl+Alt+Q quits.
+/// Usage: blood run examples.expander.main
+namespace examples.expander
+
+priv const QUIT: u32 = 1
+
+pub fn main() fails { input.Error, std.sys.IoError } {
+    provide { std.sys.Host, input.Native, input.Control, input.Watching } {
+        input.Hotkeys.add(QUIT, input.Hotkey.parse("ctrl+alt+q")?)?
+        defer input.Hotkeys.clear()
+        let now = std.time.format_rfc3339(std.sys.Clock.wall())
+        let expander = input.Expander.new()
+        expander.add(":date", now[0..10].clone())
+        expander.add(":shrug", "¯\\_(ツ)_/¯")
+        std.sys.Stdio.write_out("Watching for :date and :shrug. Nothing you type is saved. Ctrl+Alt+Q quits.\n")?
+        run(mut expander)?
+    }
+}
+
+fn run(mut expander: input.Expander) needs { input.Keyboard, input.Listener, input.Hotkeys } fails { input.Error } {
+    input.Listener.start(.All)?
+    defer input.Listener.stop()
+    while input.Hotkeys.next(0)?.is_none() {
+        if input.Listener.next(100)? is .Some(event) {
+            if expander.feed(event) is .Some(found) { found.replace()? }
+        }
+    }
+}

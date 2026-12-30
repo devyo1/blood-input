@@ -2,7 +2,6 @@ name: CI
 
 on:
   push:
-    branches: [main]
   pull_request:
 
 permissions:
@@ -37,5 +36,32 @@ jobs:
           done
       - name: Check the real system calls
         run: |
-          clang -std=c11 -Wall -Wextra -Werror -DBLOOD_INPUT_TEST_REMAP tests/live_win.c native/blood_input_win.c -luser32 -o live.exe
+          clang -std=c11 -Wall -Wextra -Werror -DBLOOD_INPUT_TEST_REMAP tests/live_win.c native/blood_input_win.c -luser32 -lgdi32 -ldwmapi -o live.exe
           ./live.exe
+
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y xvfb openbox xclip libx11-dev libxi-dev libxtst-dev libxss-dev libxinerama-dev
+      - name: Check the real X11 calls
+        run: |
+          clang -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined tests/live_x11.c native/blood_input_x11.c -lX11 -lXi -lXtst -lXss -lXinerama -lpthread -o live
+          export ASAN_OPTIONS=detect_leaks=0
+          status=0
+          timeout 60 xvfb-run -a ./live || status=1
+          timeout 90 xvfb-run -a sh -c 'for i in $(seq 25); do ./live text || exit 1; done' || status=1
+          timeout 60 xvfb-run -a sh -c 'openbox & sleep 2; ./live windows' || status=1
+          exit $status
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.28
+        if: ${{ !cancelled() }}
+      - run: blood check
+        if: ${{ !cancelled() }}
+      - run: blood test
+        if: ${{ !cancelled() }}
+      - name: Run the self-check on a virtual screen
+        if: ${{ !cancelled() }}
+        run: |
+          blood build examples.selfcheck.main -o selfcheck
+          xvfb-run -a ./selfcheck

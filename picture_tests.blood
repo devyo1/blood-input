@@ -1,0 +1,75 @@
+namespace input
+
+const RED: Color = Color { red: 200, green: 10, blue: 10 }
+const WHITE: Color = Color { red: 250, green: 250, blue: 250 }
+
+/// Letters are pixels: `r` red, `w` white, `.` see-through. Rows are separated by spaces.
+fn draw(rows: str) -> Picture {
+    let pixels: Vec<u8> = []
+    let lines = std.text.split_whitespace(rows)
+    for line in lines {
+        for i in 0..line.len() {
+            let c = if line.byte(i) == 'r' { RED } else { WHITE }
+            for part in [c.red, c.green, c.blue, if line.byte(i) == '.' { 0u8 } else { 255u8 }] { pixels.push(part) }
+        }
+    }
+    Picture { width: lines[0].len().to_u32(), height: lines.len().to_u32(), pixels }
+}
+
+test "a picture is found inside another" {
+    let screen = draw("wwwww wwrww wrrrw wwwww")
+    assert screen.find(draw("wr rr"), 0) == .Some((1, 1))
+    assert screen.find(draw("rw rr"), 0) == .Some((2, 1))
+    assert screen.find(draw("rr rr"), 0) == .None
+    assert screen.find(screen, 0) == .Some((0, 0))
+    assert draw("w").find(screen, 0) == .None
+    // The bottom right corner, and see-through pixels.
+    assert screen.find(draw("rw ww"), 0) == .Some((3, 2))
+    assert screen.find(draw(".r rr"), 0) == .Some((1, 1))
+    assert screen.find(draw(".."), 0) == .None
+}
+
+test "tolerance allows small differences" {
+    let part = draw("wr")
+    part.pixels[4] = 205
+    assert draw("wwr").find(part, 4) == .None
+    assert draw("wwr").find(part, 5) == .Some((1, 0))
+}
+
+test "a picture survives being saved" {
+    let picture = draw("wr rw rr")
+    let read = Picture.decode(picture.to_png()?)?
+    assert read == picture
+    assert read.color_at(1, 0) == .Some(RED)
+    assert read.color_at(2, 0) == .None
+    assert (try Picture.decode([1u8, 2, 3])).is_err()
+}
+
+test "a button is found on the screen and clicked" {
+    provide { Fake, std.sys.Clock.Test } {
+        let button = draw("wrw rwr")
+        let area = Rect { x: 40, y: 50, width: 60, height: 40 }
+        assert wait_for_picture(button, .{ area: .Some(area) }, std.time.millis(100))? == .None
+        FakeControl.show_picture(button, 70, 80)
+        let .Some(found) = wait_for_picture(button, .{ area: .Some(area) }, std.time.millis(100))? else { fail Error.NotListening }
+        assert found == (Rect { x: 70, y: 80, width: 3, height: 2 })
+        assert found.center() == (Point { x: 71, y: 81 })
+        assert (try Desktop.capture(Rect { x: 1900, y: 0, width: 100, height: 10 })).is_err()
+        assert (try Desktop.capture(Rect { x: 0, y: 0, width: 0, height: 10 })).is_err()
+    }
+}
+
+test "windows are arranged" {
+    provide { Fake } {
+        let left = Rect { x: 0, y: 0, width: 960, height: 1080 }
+        FakeControl.set_windows([Window { id: 5, title: "Notes", program: "notes", area: Rect { x: 9, y: 9, width: 9, height: 9 } }])
+        Desktop.place(5, left)?
+        assert Desktop.windows()?[0].area == left
+        Desktop.maximize(5)?
+        Desktop.minimize(5)?
+        Desktop.close(5)?
+        assert Desktop.windows()?.is_empty()
+        assert (try Desktop.close(5)).is_err()
+        assert FakeControl.sent().len() == 4
+    }
+}

@@ -6,6 +6,7 @@
 #define _WIN32_WINNT 0x0A00
 #endif
 #include <windows.h>
+#include <dwmapi.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
@@ -239,6 +240,34 @@ static uint32_t event_head, event_count;
 static uint64_t event_dropped;
 
 static bool key_held[512];                   // only touched by the hook thread
+static bool caps_on;                         // the same
+
+// What a key press types in the window in front, or 0. Shortcuts type nothing.
+static uint32_t typed_character(const KBDLLHOOKSTRUCT *info) {
+    wchar_t units[4] = {0};
+    int count = 1;
+    if (info->vkCode == VK_PACKET) {
+        units[0] = (wchar_t)info->scanCode;
+    } else {
+        bool control = key_held[VK_LCONTROL] || key_held[VK_RCONTROL];
+        bool alt = key_held[VK_LMENU] || key_held[VK_RMENU];
+        // Control and Alt together are AltGr, which does type.
+        if (control != alt || key_held[VK_LWIN] || key_held[VK_RWIN]) return 0;
+        BYTE state[256] = {0};
+        if (key_held[VK_LSHIFT] || key_held[VK_RSHIFT]) state[VK_SHIFT] = 0x80;
+        if (control) state[VK_CONTROL] = state[VK_MENU] = 0x80;
+        if (caps_on) state[VK_CAPITAL] = 1;
+        HKL layout = GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), NULL));
+        // Flag 4 leaves the keyboard's own state alone, so accents the user is typing still work.
+        count = ToUnicodeEx(info->vkCode, info->scanCode, state, units, 4, 4, layout);
+    }
+    if (count == 2 && IS_SURROGATE_PAIR(units[0], units[1])) {
+        return 0x10000 + (((uint32_t)units[0] - 0xD800) << 10) + ((uint32_t)units[1] - 0xDC00);
+    }
+    if (count != 1 || units[0] < 0x20 || units[0] == 0x7F || IS_HIGH_SURROGATE(units[0])
+        || IS_LOW_SURROGATE(units[0])) return 0;
+    return units[0];
+}
 
 static void push_event(const BloodInputEvent *event) {
     AcquireSRWLockExclusive(&listen_lock);
@@ -273,8 +302,10 @@ static LRESULT CALLBACK keyboard_hook(int action, WPARAM message, LPARAM param) 
         // Typed Unicode text all shares one code, so "held" means nothing for it.
         if (event.code != VK_PACKET) {
             if (!up && key_held[event.code]) event.flags |= BLOOD_INPUT_FLAG_REPEAT;
+            if (!up && !key_held[event.code] && event.code == VK_CAPITAL) caps_on = !caps_on;
             key_held[event.code] = !up;
         }
+        if (!up) event.character = typed_character(info);
         event.time_ms = info->time;
         push_event(&event);
     }
@@ -336,6 +367,8 @@ static DWORD WINAPI listen_main(LPVOID param) {
     enter_pixels();
     PeekMessageW(&message, NULL, WM_USER, WM_USER, PM_NOREMOVE); // creates the message queue
     memset(key_held, 0, sizeof key_held);
+    for (int code = VK_LSHIFT; code <= VK_RMENU; code++) key_held[code] = (GetAsyncKeyState(code) & 0x8000) != 0;
+    caps_on = (GetKeyState(VK_CAPITAL) & 1) != 0;
     set_listening(true);
     start->status = BLOOD_INPUT_OK;
     SetLastError(0);
@@ -701,5 +734,306 @@ int32_t blood_input_remap_stop(void) {
         status = BLOOD_INPUT_OK;
     }
     ReleaseSRWLockExclusive(&remap_life);
+    return status;
+}
+
+// ---- Clipboard --------------------------------------------------------------------------------
+
+// Another program may hold the clipboard for a moment, so keep trying briefly.
+static bool open_clipboard(HWND owner) {
+    for (int i = 0; i < 50; i++) {
+        if (OpenClipboard(owner)) return true;
+        Sleep(10);
+    }
+    return false;
+}
+
+// Writes UTF-16 as UTF-8. `len` is the whole length; nothing is written unless it fits.
+static int32_t give_text(const wchar_t *wide, int units, uint8_t *out, size_t cap, uint64_t *len) {
+    *len = 0;
+    if (units == 0) return BLOOD_INPUT_OK;
+    int need = WideCharToMultiByte(CP_UTF8, 0, wide, units, NULL, 0, NULL, NULL);
+    if (need <= 0) return last_error();
+    *len = (uint64_t)need;
+    if ((size_t)need <= cap) WideCharToMultiByte(CP_UTF8, 0, wide, units, (char *)out, need, NULL, NULL);
+    return BLOOD_INPUT_OK;
+}
+
+int32_t blood_input_clipboard_read(uint8_t *out, size_t cap, uint64_t *len) {
+    *len = 0;
+    if (!open_clipboard(NULL)) return BLOOD_INPUT_BLOCKED;
+    int32_t status = BLOOD_INPUT_NOTHING;
+    HANDLE data = GetClipboardData(CF_UNICODETEXT);
+    const wchar_t *wide = data != NULL ? GlobalLock(data) : NULL;
+    if (wide != NULL) {
+        size_t most = GlobalSize(data) / sizeof *wide, units = 0;
+        while (units < most && wide[units] != 0) units++;
+        status = units <= INT32_MAX ? give_text(wide, (int)units, out, cap, len) : BLOOD_INPUT_NO_MEMORY;
+        GlobalUnlock(data);
+    }
+    CloseClipboard();
+    return status;
+}
+
+int32_t blood_input_clipboard_write(const uint8_t *text, size_t len) {
+    if (len > 1u << 20 || (len > 0 && memchr(text, 0, len) != NULL)) return BLOOD_INPUT_INVALID;
+    int units = len == 0 ? 0 : MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)text, (int)len, NULL, 0);
+    if (len > 0 && units <= 0) return BLOOD_INPUT_INVALID;
+    HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, ((size_t)units + 1) * sizeof(wchar_t));
+    wchar_t *wide = memory != NULL ? GlobalLock(memory) : NULL;
+    if (wide == NULL) return BLOOD_INPUT_NO_MEMORY;
+    if (units > 0) MultiByteToWideChar(CP_UTF8, 0, (const char *)text, (int)len, wide, units);
+    wide[units] = 0;
+    GlobalUnlock(memory);
+    // Setting data needs an owner window; a hidden one that lives just long enough will do.
+    HWND owner = CreateWindowExW(0, L"STATIC", NULL, 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, GetModuleHandleW(NULL), NULL);
+    int32_t status = BLOOD_INPUT_BLOCKED;
+    if (owner != NULL && open_clipboard(owner)) {
+        if (EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, memory) != NULL) {
+            memory = NULL; // Windows owns it now
+            status = BLOOD_INPUT_OK;
+        }
+        CloseClipboard();
+    }
+    if (owner != NULL) DestroyWindow(owner);
+    if (memory != NULL) GlobalFree(memory);
+    return status;
+}
+
+// ---- Desktop ----------------------------------------------------------------------------------
+
+static HWND window_from_id(uint64_t id) { return (HWND)(uintptr_t)id; }
+
+int32_t blood_input_window_active(uint64_t *id) {
+    *id = (uint64_t)(uintptr_t)GetForegroundWindow();
+    return *id != 0 ? BLOOD_INPUT_OK : BLOOD_INPUT_NOTHING;
+}
+
+typedef struct WindowList { uint64_t *ids; size_t cap; uint64_t count; } WindowList;
+
+static BOOL CALLBACK add_window(HWND window, LPARAM param) {
+    WindowList *list = (WindowList *)param;
+    DWORD cloaked = 0;
+    // Skip what the user can't see, such as Store apps that are suspended in the background.
+    if (!IsWindowVisible(window) || GetWindowTextLengthW(window) == 0) return TRUE;
+    if (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) return TRUE;
+    if (SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof cloaked)) && cloaked != 0) return TRUE;
+    if (list->count < list->cap) list->ids[list->count] = (uint64_t)(uintptr_t)window;
+    list->count++;
+    return TRUE;
+}
+
+int32_t blood_input_window_list(uint64_t *ids, size_t cap, uint64_t *count) {
+    WindowList list = {ids, cap, 0};
+    EnumWindows(add_window, (LPARAM)&list);
+    *count = list.count;
+    return BLOOD_INPUT_OK;
+}
+
+int32_t blood_input_window_area(uint64_t id, BloodInputRect *out) {
+    RECT area;
+    memset(out, 0, sizeof *out);
+    DPI_AWARENESS_CONTEXT previous = enter_pixels();
+    // Windows 10 and 11 count an invisible border as part of the window; people don't.
+    BOOL ok = GetWindowRect(window_from_id(id), &area);
+    if (ok) DwmGetWindowAttribute(window_from_id(id), DWMWA_EXTENDED_FRAME_BOUNDS, &area, sizeof area);
+    leave_pixels(previous);
+    if (!ok) return BLOOD_INPUT_NOTHING;
+    *out = (BloodInputRect){area.left, area.top, area.right - area.left, area.bottom - area.top};
+    return BLOOD_INPUT_OK;
+}
+
+int32_t blood_input_window_title(uint64_t id, uint8_t *out, size_t cap, uint64_t *len) {
+    wchar_t wide[1024];
+    *len = 0;
+    if (!IsWindow(window_from_id(id))) return BLOOD_INPUT_NOTHING;
+    return give_text(wide, GetWindowTextW(window_from_id(id), wide, 1024), out, cap, len);
+}
+
+int32_t blood_input_window_program(uint64_t id, uint8_t *out, size_t cap, uint64_t *len) {
+    wchar_t path[1024];
+    DWORD pid = 0, units = 1024;
+    *len = 0;
+    if (GetWindowThreadProcessId(window_from_id(id), &pid) == 0) return BLOOD_INPUT_NOTHING;
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (process == NULL) return BLOOD_INPUT_OK; // a protected program: leave its name empty
+    BOOL ok = QueryFullProcessImageNameW(process, 0, path, &units);
+    CloseHandle(process);
+    if (!ok) return BLOOD_INPUT_OK;
+    DWORD start = units;
+    while (start > 0 && path[start - 1] != L'\\') start--;
+    return give_text(path + start, (int)(units - start), out, cap, len);
+}
+
+// Another program's window may be stuck, so don't wait for it. Our own thread's window must change
+// now, because it can't answer while we wait.
+static bool show(HWND window, int how) {
+    if (GetWindowThreadProcessId(window, NULL) != GetCurrentThreadId()) return ShowWindowAsync(window, how);
+    ShowWindow(window, how);
+    return true;
+}
+
+int32_t blood_input_window_focus(uint64_t id) {
+    HWND window = window_from_id(id);
+    if (!IsWindow(window)) return BLOOD_INPUT_NOTHING;
+    if (IsIconic(window)) show(window, SW_RESTORE);
+    if (GetForegroundWindow() == window) return BLOOD_INPUT_OK;
+    // Windows only lets the program that sent the latest input change the window in front. This
+    // empty mouse event does nothing else.
+    INPUT nothing;
+    memset(&nothing, 0, sizeof nothing);
+    nothing.type = INPUT_MOUSE;
+    SendInput(1, &nothing, sizeof nothing);
+    SetForegroundWindow(window);
+    for (int i = 0; i < 50; i++) {
+        if (GetForegroundWindow() == window) return BLOOD_INPUT_OK;
+        Sleep(10);
+    }
+    return BLOOD_INPUT_BLOCKED;
+}
+
+int32_t blood_input_pixel(int32_t x, int32_t y, uint32_t *rgb) {
+    *rgb = 0;
+    DPI_AWARENESS_CONTEXT previous = enter_pixels();
+    HDC screen = GetDC(NULL);
+    COLORREF color = screen != NULL ? GetPixel(screen, x, y) : CLR_INVALID;
+    if (screen != NULL) ReleaseDC(NULL, screen);
+    leave_pixels(previous);
+    if (color == CLR_INVALID) return BLOOD_INPUT_INVALID;
+    *rgb = (uint32_t)GetRValue(color) << 16 | (uint32_t)GetGValue(color) << 8 | GetBValue(color);
+    return BLOOD_INPUT_OK;
+}
+
+int32_t blood_input_idle(uint64_t *ms) {
+    LASTINPUTINFO info = {sizeof info, 0};
+    *ms = 0;
+    if (!GetLastInputInfo(&info)) return last_error();
+    *ms = (DWORD)(GetTickCount() - info.dwTime); // 32-bit, so it stays right when the clock wraps
+    return BLOOD_INPUT_OK;
+}
+
+typedef struct MonitorList { BloodInputRect *areas; size_t cap; uint64_t count; } MonitorList;
+
+static BOOL CALLBACK add_monitor(HMONITOR monitor, HDC context, LPRECT area, LPARAM param) {
+    (void)context;
+    MonitorList *list = (MonitorList *)param;
+    MONITORINFO info = {.cbSize = sizeof info};
+    BloodInputRect rect = {area->left, area->top, area->right - area->left, area->bottom - area->top};
+    if (list->count < list->cap) {
+        BloodInputRect *mine = &list->areas[list->count * 2];
+        mine[0] = mine[1] = rect;
+        if (GetMonitorInfoW(monitor, &info)) {
+            RECT work = info.rcWork;
+            mine[1] = (BloodInputRect){work.left, work.top, work.right - work.left, work.bottom - work.top};
+            if (info.dwFlags & MONITORINFOF_PRIMARY) {
+                BloodInputRect main_one[2] = {mine[0], mine[1]};
+                memcpy(mine, list->areas, sizeof main_one);
+                memcpy(list->areas, main_one, sizeof main_one);
+            }
+        }
+    }
+    list->count++;
+    return TRUE;
+}
+
+int32_t blood_input_monitors(BloodInputRect *areas, size_t cap, uint64_t *count) {
+    MonitorList list = {areas, cap / 2, 0};
+    DPI_AWARENESS_CONTEXT previous = enter_pixels();
+    EnumDisplayMonitors(NULL, NULL, add_monitor, (LPARAM)&list);
+    leave_pixels(previous);
+    *count = list.count;
+    return list.count > 0 ? BLOOD_INPUT_OK : BLOOD_INPUT_BLOCKED;
+}
+
+static bool same_rect(const BloodInputRect *a, const BloodInputRect *b) {
+    return a->x == b->x && a->y == b->y && a->width == b->width && a->height == b->height;
+}
+
+int32_t blood_input_window_place(uint64_t id, int32_t x, int32_t y, int32_t width, int32_t height) {
+    HWND window = window_from_id(id);
+    BloodInputRect want = {x, y, width, height}, shown;
+    if (width <= 0 || height <= 0 || width > 32767 || height > 32767 || x < -32768 || x > 32767 || y < -32768 || y > 32767) return BLOOD_INPUT_INVALID;
+    if (!IsWindow(window)) return BLOOD_INPUT_NOTHING;
+    if (IsIconic(window) || IsZoomed(window)) {
+        show(window, SW_RESTORE);
+        for (int i = 0; i < 50 && (IsIconic(window) || IsZoomed(window)); i++) Sleep(10);
+    }
+    DPI_AWARENESS_CONTEXT previous = enter_pixels();
+    int32_t status = BLOOD_INPUT_OK;
+    // Moving to a monitor with other scaling can resize the window, so check and try again.
+    for (int i = 0; i < 25 && status == BLOOD_INPUT_OK; i++) {
+        RECT outer;
+        if (blood_input_window_area(id, &shown) != BLOOD_INPUT_OK || !GetWindowRect(window, &outer)) {
+            status = BLOOD_INPUT_NOTHING;
+        } else if (same_rect(&shown, &want)) {
+            break;
+        } else {
+            // Add the invisible border back on.
+            SetLastError(0);
+            if (!SetWindowPos(window, NULL, x - (shown.x - outer.left), y - (shown.y - outer.top),
+                    width + (outer.right - outer.left - shown.width), height + (outer.bottom - outer.top - shown.height),
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS)) status = last_error();
+            Sleep(20);
+        }
+    }
+    leave_pixels(previous);
+    return status;
+}
+
+static int32_t show_window(uint64_t id, int how) {
+    HWND window = window_from_id(id);
+    if (!IsWindow(window)) return BLOOD_INPUT_NOTHING;
+    SetLastError(0);
+    return show(window, how) ? BLOOD_INPUT_OK : last_error();
+}
+
+int32_t blood_input_window_minimize(uint64_t id) { return show_window(id, SW_MINIMIZE); }
+int32_t blood_input_window_maximize(uint64_t id) { return show_window(id, SW_MAXIMIZE); }
+
+int32_t blood_input_window_close(uint64_t id) {
+    if (!IsWindow(window_from_id(id))) return BLOOD_INPUT_NOTHING;
+    SetLastError(0);
+    return PostMessageW(window_from_id(id), WM_CLOSE, 0, 0) ? BLOOD_INPUT_OK : last_error();
+}
+
+int32_t blood_input_capture(int32_t x, int32_t y, int32_t width, int32_t height, uint8_t *out, size_t len) {
+    BloodInputRect desktop;
+    int32_t status = blood_input_screen(&desktop);
+    if (status != BLOOD_INPUT_OK) return status;
+    if (width <= 0 || height <= 0 || x < desktop.x || y < desktop.y
+        || (int64_t)x + width > (int64_t)desktop.x + desktop.width || (int64_t)y + height > (int64_t)desktop.y + desktop.height
+        || len != (size_t)width * (size_t)height * 4) return BLOOD_INPUT_INVALID;
+    DPI_AWARENESS_CONTEXT previous = enter_pixels();
+    BITMAPINFO info;
+    memset(&info, 0, sizeof info);
+    info.bmiHeader.biSize = sizeof info.bmiHeader;
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = -height; // top row first
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    void *bits = NULL;
+    HDC screen = GetDC(NULL);
+    HDC memory = screen != NULL ? CreateCompatibleDC(screen) : NULL;
+    HBITMAP bitmap = memory != NULL ? CreateDIBSection(memory, &info, DIB_RGB_COLORS, &bits, NULL, 0) : NULL;
+    status = bitmap != NULL ? BLOOD_INPUT_BLOCKED : BLOOD_INPUT_NO_MEMORY;
+    if (bitmap != NULL) {
+        HGDIOBJ old = SelectObject(memory, bitmap);
+        if (BitBlt(memory, 0, 0, width, height, screen, x, y, SRCCOPY)) {
+            GdiFlush();
+            const uint8_t *from = bits;
+            for (size_t i = 0; i < len; i += 4) {
+                out[i] = from[i + 2];
+                out[i + 1] = from[i + 1];
+                out[i + 2] = from[i];
+                out[i + 3] = 255;
+            }
+            status = BLOOD_INPUT_OK;
+        }
+        SelectObject(memory, old);
+        DeleteObject(bitmap);
+    }
+    if (memory != NULL) DeleteDC(memory);
+    if (screen != NULL) ReleaseDC(NULL, screen);
+    leave_pixels(previous);
     return status;
 }

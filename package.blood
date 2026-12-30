@@ -1,8 +1,8 @@
-/// `input`: control and watch the keyboard and mouse. `native/` holds the operating-system code.
+/// `input`: control the keyboard, mouse and windows. `native/` holds the operating-system code.
 Package {
     name: "input"
-    version: "0.2.0"
-    // Only for the pauses in `type_slowly`, `glide_to` and `replay`.
+    version: "0.4.0"
+    // Only for pauses, as in `type_slowly`, `paste_text` and `replay`.
     caps: [.Clock]
     ffi: Ffi {
         symbols: ["blood_input_*"]
@@ -10,9 +10,14 @@ Package {
         windows: Link {
             c_sources: ["native/blood_input_win.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra"]
-            libs: ["user32"]
+            libs: ["user32", "gdi32", "dwmapi"]
         }
-        linux: Link { c_sources: ["native/blood_input_stub.c"], c_flags: ["-std=c11", "-Wall", "-Wextra"] }
+        linux: Link {
+            c_sources: ["native/blood_input_x11.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+            libs: ["X11", "Xi", "Xtst", "Xss", "Xinerama", "pthread"]
+        }
         macos: Link { c_sources: ["native/blood_input_stub.c"], c_flags: ["-std=c11", "-Wall", "-Wextra"] }
     }
+    deps: [Dep { name: "image", source: .Blood }]
 }

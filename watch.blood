@@ -20,6 +20,16 @@ pub struct Event {
     pub injected: bool = false
     /// Milliseconds on the system's own clock. Only the difference between two events means anything.
     pub time_ms: u32 = 0
+    /// The Unicode character a `KeyDown` types in the program in front, with Shift, Caps Lock and the keyboard layout
+    /// applied. `.None` for other events, shortcuts, and keys like Enter and the arrows.
+    pub character: Option<u32> = .None
+}
+
+/// What this event types, as text. Empty if it types nothing.
+pub fn Event.text(event: Event) -> str {
+    let out = ""
+    if event.character is .Some(character) { std.text.push_scalar(mut out, character) }
+    out
 }
 
 /// What `Listener.start` should watch. Ask only for what you need.

@@ -1,0 +1,79 @@
+namespace input
+
+/// Notices abbreviations as the user types them, from the events a `Listener` returns.
+///
+/// ```rust
+/// let expander = input.Expander.new()
+/// expander.add(":sig", "Kind regards,\nAda")
+/// input.Listener.start(.All)?
+/// defer input.Listener.stop()
+/// while true {
+///     if input.Listener.next(1000)? is .Some(event) {
+///         if expander.feed(event) is .Some(found) { found.replace()? }
+///     }
+/// }
+/// ```
+pub struct Expander {
+    priv rules: Vec<Expansion>
+    priv typed: str
+    priv longest: u64
+}
+
+/// An abbreviation the user typed and the text that takes its place.
+@derive(Eq, Show)
+pub struct Expansion { pub trigger: str, pub text: str }
+
+/// An expander with no abbreviations yet.
+pub fn Expander.new() -> Expander { Expander { rules: [], typed: "", longest: 0 } }
+
+/// Adds an abbreviation. Start it with something you never type otherwise, like `:sig`: it's
+/// noticed anywhere, even inside a word. Adding the same trigger again replaces its text.
+pub fn Expander.add(mut expander: Expander, trigger: str, text: str) {
+    expander.rules.retain { rule => rule.trigger != trigger }
+    if trigger.is_empty() { return }
+    expander.rules.push(Expansion { trigger: trigger.clone(), text: text.clone() })
+    expander.longest = std.num.max(expander.longest, trigger.len())
+}
+
+/// Takes the next event. Returns the abbreviation it completes, the longest if several fit.
+/// Injected events are ignored.
+pub fn Expander.feed(mut expander: Expander, event: Event) -> Option<Expansion> {
+    if event.injected { return .None }
+    match event.action {
+        .KeyDown { key, .. } => {
+            if key == .Backspace {
+                let end = expander.typed.floor_char_boundary(std.num.max(expander.typed.len(), 1) - 1)
+                expander.typed = expander.typed[0..end].clone()
+                return .None
+            }
+            if event.character.is_none() {
+                // Shift is part of typing. Any other key may have moved the cursor.
+                if key.either_side() != .Shift && key != .CapsLock { expander.typed = "" }
+                return .None
+            }
+            expander.typed.push(event.text())
+        }
+        .ButtonDown { .. } => { expander.typed = ""; return .None }
+        _ => return .None
+    }
+    let best: Option<Expansion> = .None
+    let best_len: u64 = 0
+    for rule in expander.rules {
+        if rule.trigger.len() > best_len && expander.typed.ends_with(rule.trigger) {
+            best_len = rule.trigger.len()
+            best = .Some(rule.clone())
+        }
+    }
+    if best.is_some() { expander.typed = "" }
+    if expander.typed.len() > expander.longest {
+        let from = expander.typed.floor_char_boundary(expander.typed.len() - expander.longest)
+        expander.typed = expander.typed[from..expander.typed.len()].clone()
+    }
+    best
+}
+
+/// Deletes the abbreviation the user just typed and types the text instead.
+pub fn Expansion.replace(found: Expansion) needs { Keyboard } fails { Error } {
+    for _ in found.trigger.chars() { tap(.Backspace)? }
+    Keyboard.type_text(found.text)?
+}

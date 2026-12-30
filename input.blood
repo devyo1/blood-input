@@ -52,7 +52,7 @@ pub enum Button {
 }
 
 /// A place on the desktop in physical pixels. It can be negative with more than one monitor.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Hash, Show)
 pub struct Point { pub x: i32, pub y: i32 }
 
 /// A rectangle on the desktop in physical pixels.

@@ -1,0 +1,167 @@
+namespace input
+
+/// Part of the screen, or a picture to look for on it.
+@derive(Eq, Show)
+pub struct Picture {
+    pub width: u32
+    pub height: u32
+    // Four bytes a pixel: red, green, blue, and how solid it is.
+    priv pixels: Vec<u8>
+}
+
+priv const BAD_PICTURE: str = "this isn't a picture that can be read"
+
+priv const OFF_SCREEN: str = "this area isn't all on the desktop"
+
+/// Refuses sizes no desktop has before memory is set aside for them.
+priv fn check_capture(area: Rect) fails { Error } {
+    if area.width <= 0 || area.height <= 0 || area.width > 65535 || area.height > 65535 {
+        fail .Invalid { message: OFF_SCREEN.clone() }
+    }
+}
+
+/// Reads a PNG, JPEG, BMP, GIF or WebP file's bytes.
+pub fn Picture.decode(bytes: [u8]) -> Picture fails { Error } {
+    try {
+        let made = image.decode(bytes, image.Caps {})?
+        Picture { width: made.w, height: made.h, pixels: made.pixels.clone() }
+    } catch { _ => fail Error.Invalid { message: BAD_PICTURE.clone() } }
+}
+
+/// The picture as a PNG file's bytes.
+pub fn Picture.to_png(picture: Picture) -> Vec<u8> fails { Error } {
+    try {
+        image.png_encode(image.Image { w: picture.width, h: picture.height, pixels: picture.pixels.clone() })?
+    } catch { _ => fail Error.Invalid { message: "this picture is empty or too large" } }
+}
+
+/// The color at a place counted from the picture's top left, or `.None` outside it.
+pub fn Picture.color_at(picture: Picture, x: u32, y: u32) -> Option<Color> {
+    if x >= picture.width || y >= picture.height { return .None }
+    let at = (y.to_u64() * picture.width.to_u64() + x.to_u64()) * 4
+    .Some(Color { red: picture.pixels[at], green: picture.pixels[at + 1], blue: picture.pixels[at + 2] })
+}
+
+/// Where `part` first appears, from the top, as its top left corner. Each of a pixel's three colors
+/// may differ by `tolerance`. See-through pixels in `part` match anything.
+pub fn Picture.find(picture: Picture, part: Picture, tolerance: u8) -> Option<(u32, u32)> {
+    if part.width > picture.width || part.height > picture.height { return .None }
+    let .Some(probe) = telling_pixel(part) else { return .None }
+    let wide = picture.width.to_u64() * 4
+    let part_wide = part.width.to_u64() * 4
+    let most = tolerance.to_i32()
+    let probe_at = probe.1 * part_wide + probe.0 * 4
+    for y in 0..=(picture.height - part.height).to_u64() {
+        for x in 0..=(picture.width - part.width).to_u64() {
+            // Most places fail on this one pixel, so the rest is rarely looked at.
+            if same_pixel(picture.pixels, (y + probe.1) * wide + (x + probe.0) * 4, part.pixels, probe_at, most) {
+                if same_area(picture.pixels, y * wide + x * 4, wide, part, part_wide, most) {
+                    return .Some((x.to_u32(), y.to_u32()))
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn same_area(screen: [u8], from: u64, wide: u64, part: Picture, part_wide: u64, most: i32) -> bool {
+    for row in 0..part.height.to_u64() {
+        for column in 0..part.width.to_u64() {
+            let at = row * part_wide + column * 4
+            if part.pixels[at + 3] >= 128 && !same_pixel(screen, from + row * wide + column * 4, part.pixels, at, most) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn same_pixel(a: [u8], i: u64, b: [u8], j: u64, most: i32) -> bool {
+    difference(a[i], b[j]) <= most && difference(a[i + 1], b[j + 1]) <= most && difference(a[i + 2], b[j + 2]) <= most
+}
+
+priv fn difference(a: u8, b: u8) -> i32 {
+    let by = a.to_i32() - b.to_i32()
+    if by < 0 { -by } else { by }
+}
+
+/// The solid pixel least like the first solid one, which is usually background. Looking for it first
+/// is much faster. `.None` if the picture is entirely see-through.
+priv fn telling_pixel(part: Picture) -> Option<(u64, u64)> {
+    let first: Option<u64> = .None
+    let best: Option<(u64, u64)> = .None
+    let best_by: i32 = -1
+    for y in 0..part.height.to_u64() {
+        for x in 0..part.width.to_u64() {
+            let at = (y * part.width.to_u64() + x) * 4
+            if part.pixels[at + 3] >= 128 {
+                let base = first ?? at
+                first = .Some(base)
+                let by = difference(part.pixels[at], part.pixels[base])
+                    + difference(part.pixels[at + 1], part.pixels[base + 1])
+                    + difference(part.pixels[at + 2], part.pixels[base + 2])
+                if by > best_by {
+                    best_by = by
+                    best = .Some((x, y))
+                }
+            }
+        }
+    }
+    best
+}
+
+/// How `find_picture` looks.
+@derive(Copy, Eq, Show)
+pub struct FindOptions {
+    /// How much each color may differ, from 0 for exact to 255. Raise it for JPEGs and soft edges.
+    pub tolerance: u8 = 8
+    /// Where to look. Every monitor if left out; a small area is much faster.
+    pub area: Option<Rect> = .None
+}
+
+/// Finds a picture on the screen, such as a button saved from a screenshot. Click its middle with
+/// `Rect.center`. The picture must be the size it has on the screen.
+pub fn find_picture(picture: Picture, options: FindOptions) -> Option<Rect> needs { Desktop } fails { Error } {
+    let area = options.area ?? whole_desktop()?
+    if Desktop.capture(area)?.find(picture, options.tolerance) is .Some(at) {
+        return .Some(Rect {
+            x: area.x + at.0.to_i32(), y: area.y + at.1.to_i32(),
+            width: picture.width.to_i32(), height: picture.height.to_i32(),
+        })
+    }
+    .None
+}
+
+/// Waits for a picture like `find_picture` does. `.None` if it doesn't appear in time.
+pub fn wait_for_picture(picture: Picture, options: FindOptions, timeout: std.time.Duration) -> Option<Rect>
+    needs { Desktop, std.sys.Clock } fails { Error } {
+    let end = std.sys.Clock.now() + std.num.max(timeout.ns, 0).to_u64()
+    while true {
+        if find_picture(picture, options)? is .Some(found) { return .Some(found) }
+        if std.sys.Clock.now() >= end { return .None }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    .None
+}
+
+/// The middle of a rectangle.
+pub fn Rect.center(area: Rect) -> Point { Point { x: area.x + area.width / 2, y: area.y + area.height / 2 } }
+
+/// Whether a point is inside a rectangle.
+pub fn Rect.contains(area: Rect, at: Point) -> bool {
+    at.x >= area.x && at.y >= area.y && at.x < area.x + area.width && at.y < area.y + area.height
+}
+
+/// The rectangle around every monitor.
+priv fn whole_desktop() -> Rect needs { Desktop } fails { Error } {
+    let monitors = Desktop.monitors()?
+    let all = monitors[0].area
+    for monitor in monitors {
+        let right = std.num.max(all.x + all.width, monitor.area.x + monitor.area.width)
+        let bottom = std.num.max(all.y + all.height, monitor.area.y + monitor.area.height)
+        let x = std.num.min(all.x, monitor.area.x)
+        let y = std.num.min(all.y, monitor.area.y)
+        all = Rect { x, y, width: right - x, height: bottom - y }
+    }
+    all
+}

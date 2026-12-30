@@ -2,7 +2,7 @@ namespace input
 
 @derive(Copy)
 @repr(C)
-priv struct RawEvent { kind: u32, code: u32, x: i32, y: i32, delta: i32, flags: u32, time_ms: u32 }
+priv struct RawEvent { kind: u32, code: u32, x: i32, y: i32, delta: i32, flags: u32, time_ms: u32, character: u32 }
 
 @derive(Copy)
 @repr(C)
@@ -30,11 +30,28 @@ pub shareable extern service Native {
     fn remap_remove(code: u32) -> i32 = "blood_input_remap_remove"
     fn remap_stop() -> i32 = "blood_input_remap_stop"
     fn hotkey_stop() -> i32 = "blood_input_hotkey_stop"
+    fn clipboard_read(mut out: [u8], mut len: u64) -> i32 = "blood_input_clipboard_read"
+    fn clipboard_write(text: [u8]) -> i32 = "blood_input_clipboard_write"
+    fn window_active(mut id: u64) -> i32 = "blood_input_window_active"
+    fn window_list(mut ids: [u64], mut count: u64) -> i32 = "blood_input_window_list"
+    fn window_area(id: u64, mut out: RawRect) -> i32 = "blood_input_window_area"
+    fn window_title(id: u64, mut out: [u8], mut len: u64) -> i32 = "blood_input_window_title"
+    fn window_program(id: u64, mut out: [u8], mut len: u64) -> i32 = "blood_input_window_program"
+    fn window_focus(id: u64) -> i32 = "blood_input_window_focus"
+    fn pixel(x: i32, y: i32, mut rgb: u32) -> i32 = "blood_input_pixel"
+    fn idle(mut ms: u64) -> i32 = "blood_input_idle"
+    fn monitors(mut areas: [RawRect], mut count: u64) -> i32 = "blood_input_monitors"
+    fn window_place(id: u64, x: i32, y: i32, width: i32, height: i32) -> i32 = "blood_input_window_place"
+    fn window_minimize(id: u64) -> i32 = "blood_input_window_minimize"
+    fn window_maximize(id: u64) -> i32 = "blood_input_window_maximize"
+    fn window_close(id: u64) -> i32 = "blood_input_window_close"
+    fn capture(x: i32, y: i32, width: i32, height: i32, mut out: [u8]) -> i32 = "blood_input_capture"
 }
 
 // Status codes shared with native/blood_input.h.
 priv const TIMEOUT: i32 = -5
 priv const NOT_RUNNING: i32 = -4
+priv const NOTHING: i32 = -9
 
 priv fn check(status: i32, invalid: str) fails { Error } {
     match status {
@@ -68,7 +85,8 @@ priv fn decode_event(raw: RawEvent) -> Event {
         7 => .Scroll { dx: raw.delta, dy: 0, at },
         _ => .MouseMove { at },
     }
-    Event { action, injected: (raw.flags & 1) != 0, time_ms: raw.time_ms }
+    let character: Option<u32> = if raw.character == 0 { .None } else { .Some(raw.character) }
+    Event { action, injected: (raw.flags & 1) != 0, time_ms: raw.time_ms, character }
 }
 
 /// The real keyboard.
@@ -113,7 +131,7 @@ pub layer Listener.Live: Listener needs { Native } {
         check(Native.listen_start(bits), "watch")?
     }
     fn next(timeout_ms: u32) -> Option<Event> fails { Error } {
-        let raw = RawEvent { kind: 0, code: 0, x: 0, y: 0, delta: 0, flags: 0, time_ms: 0 }
+        let raw = RawEvent { kind: 0, code: 0, x: 0, y: 0, delta: 0, flags: 0, time_ms: 0, character: 0 }
         let status = Native.listen_next(mut raw, timeout_ms)
         if status == TIMEOUT { return .None }
         check(status, "timeout")?
@@ -157,6 +175,111 @@ pub layer Remapper.Live: Remapper needs { Native } {
     fn block(key: Key) fails { Error } { check(Native.remap_set(key.code(), 0), "this key cannot be blocked")? }
     fn restore(key: Key) fails { Error } { check(Native.remap_remove(key.code()), "this key cannot be remapped")? }
     fn clear() { let _ = Native.remap_stop() }
+}
+
+/// The real clipboard. Provide it by name.
+pub layer Clipboard.Live: Clipboard needs { Native } {
+    fn read() -> Option<str> fails { Error } {
+        let cap: u64 = 4096
+        while true {
+            let buffer = Vec.filled<u8>(cap, 0)
+            let len: u64 = 0
+            let status = Native.clipboard_read(mut buffer, mut len)
+            if status == NOTHING { return .None }
+            check(status, "clipboard")?
+            if len <= cap { return .Some(std.text.from_utf8_lossy(buffer.slice(0, len))) }
+            cap = len
+        }
+        .None
+    }
+    fn write(text: str) fails { Error } {
+        check(Native.clipboard_write(text), "clipboard text must be at most 1 MiB, without zero bytes")?
+    }
+}
+
+priv const WINDOW_GONE: str = "this window is gone"
+
+/// Like `check`, for calls that take a window's id.
+priv fn check_window(status: i32) fails { Error } {
+    if status == NOTHING { fail .Invalid { message: WINDOW_GONE.clone() } }
+    check(status, "that isn't a possible window size")?
+}
+
+priv fn rect_from(raw: RawRect) -> Rect { Rect { x: raw.x, y: raw.y, width: raw.width, height: raw.height } }
+
+/// Everything about a window, or `.None` if it closed meanwhile.
+priv fn read_window(id: u64) -> Option<Window> needs { Native } fails { Error } {
+    let raw = RawRect { x: 0, y: 0, width: 0, height: 0 }
+    let title = Vec.filled<u8>(4096, 0)
+    let program = Vec.filled<u8>(4096, 0)
+    let title_len: u64 = 0
+    let program_len: u64 = 0
+    for status in [
+        Native.window_area(id, mut raw),
+        Native.window_title(id, mut title, mut title_len),
+        Native.window_program(id, mut program, mut program_len),
+    ] {
+        if status == NOTHING { return .None }
+        check(status, "window")?
+    }
+    .Some(Window {
+        id,
+        title: std.text.from_utf8_lossy(title.slice(0, std.num.min(title_len, 4096))),
+        program: std.text.from_utf8_lossy(program.slice(0, std.num.min(program_len, 4096))),
+        area: rect_from(raw),
+    })
+}
+
+/// The real desktop. Provide it by name.
+pub layer Desktop.Live: Desktop needs { Native } {
+    fn active() -> Option<Window> fails { Error } {
+        let id: u64 = 0
+        let status = Native.window_active(mut id)
+        if status == NOTHING { return .None }
+        check(status, "window")?
+        read_window(id)?
+    }
+    fn windows() -> Vec<Window> fails { Error } {
+        let ids = Vec.filled<u64>(1024, 0)
+        let count: u64 = 0
+        check(Native.window_list(mut ids, mut count), "window")?
+        let found: Vec<Window> = []
+        for i in 0..std.num.min(count, 1024) {
+            if read_window(ids[i])? is .Some(window) {
+                if !window.title.is_empty() { found.push(window.clone()) }
+            }
+        }
+        found
+    }
+    fn focus(window_id: u64) fails { Error } { check_window(Native.window_focus(window_id))? }
+    fn place(window_id: u64, area: Rect) fails { Error } {
+        check_window(Native.window_place(window_id, area.x, area.y, area.width, area.height))?
+    }
+    fn minimize(window_id: u64) fails { Error } { check_window(Native.window_minimize(window_id))? }
+    fn maximize(window_id: u64) fails { Error } { check_window(Native.window_maximize(window_id))? }
+    fn close(window_id: u64) fails { Error } { check_window(Native.window_close(window_id))? }
+    fn capture(area: Rect) -> Picture fails { Error } {
+        check_capture(area)?
+        let pixels = Vec.filled<u8>(area.width.to_u64() * area.height.to_u64() * 4, 0)
+        check(Native.capture(area.x, area.y, area.width, area.height, mut pixels), OFF_SCREEN)?
+        Picture { width: area.width.to_u32(), height: area.height.to_u32(), pixels }
+    }
+    fn pixel(x: i32, y: i32) -> Color fails { Error } {
+        let rgb: u32 = 0
+        check(Native.pixel(x, y, mut rgb), "there is no pixel here")?
+        Color { red: (rgb >> 16 & 255).to_u8(), green: (rgb >> 8 & 255).to_u8(), blue: (rgb & 255).to_u8() }
+    }
+    fn idle_ms() -> u64 fails { Error } {
+        let ms: u64 = 0
+        check(Native.idle(mut ms), "idle")?
+        ms
+    }
+    fn monitors() -> Vec<Monitor> fails { Error } {
+        let raw = Vec.filled<RawRect>(128, RawRect { x: 0, y: 0, width: 0, height: 0 })
+        let count: u64 = 0
+        check(Native.monitors(mut raw, mut count), "monitor")?
+        [Monitor { area: rect_from(raw[i * 2]), usable: rect_from(raw[i * 2 + 1]) } for i in 0..std.num.min(count, 64)]
+    }
 }
 
 /// Real sending: `provide { input.Native, input.Control } { ... }`.

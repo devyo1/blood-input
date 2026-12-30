@@ -22,9 +22,7 @@ pub fn main() fails { input.Error, std.sys.IoError } {
 
 fn type_date() needs { input.Keyboard, input.Listener, std.sys.Clock } fails { input.Error } {
     // The user is still holding the hotkey, and Ctrl would turn the date into shortcuts.
-    while input.Listener.is_down(.Control) || input.Listener.is_down(.Alt) {
-        std.sys.Clock.sleep(std.time.millis(10))
-    }
+    input.wait_for_release([.Control, .Alt])
     let now = std.time.format_rfc3339(std.sys.Clock.wall())
     input.Keyboard.type_text(now[0..10].clone())?
 }

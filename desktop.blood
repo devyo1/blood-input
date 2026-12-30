@@ -1,0 +1,131 @@
+namespace input
+
+/// The text on the clipboard. It often holds passwords, so read it only when the user asks you to.
+///
+/// On Linux, text written here is gone once your program ends, unless a clipboard manager kept it.
+pub shareable service Clipboard {
+    /// The text, or `.None` if the clipboard is empty or holds something else, such as a picture.
+    fn read() -> Option<str> fails { Error }
+    /// Replaces whatever is on the clipboard.
+    fn write(text: str) fails { Error }
+}
+
+/// A window on the desktop, as it was when you asked.
+@derive(Eq, Show)
+pub struct Window {
+    /// Pass this to `Desktop.focus`. It means nothing once the window is closed.
+    pub id: u64
+    pub title: str
+    /// The program's file name, like `notepad.exe` or `firefox`. Empty if the system won't say.
+    pub program: str
+    /// Where it is, in physical pixels.
+    pub area: Rect
+}
+
+/// One monitor, in physical pixels.
+@derive(Copy, Eq, Show)
+pub struct Monitor {
+    pub area: Rect
+    /// The part not covered by the taskbar or panels.
+    pub usable: Rect
+}
+
+/// A color, each part from 0 to 255.
+@derive(Copy, Eq, Show)
+pub struct Color { pub red: u8, pub green: u8, pub blue: u8 }
+
+/// Finds and arranges windows, and looks at the screen.
+pub shareable service Desktop {
+    /// The window in front, which gets what `Keyboard` sends. `.None` if there is none.
+    fn active() -> Option<Window> fails { Error }
+    /// Every window with a title, front to back. Minimized ones are included.
+    fn windows() -> Vec<Window> fails { Error }
+    /// Brings a window to the front and waits until it's there. `Blocked` if the system refuses.
+    fn focus(window_id: u64) fails { Error }
+    /// The color of one pixel on the screen.
+    fn pixel(x: i32, y: i32) -> Color fails { Error }
+    /// Milliseconds since the last input. Input sent by programs counts too.
+    fn idle_ms() -> u64 fails { Error }
+    /// Every monitor. The main one is first.
+    fn monitors() -> Vec<Monitor> fails { Error }
+    /// Moves and resizes a window, first bringing it back if it's minimized or maximized. A program
+    /// may refuse to go below a size of its own.
+    fn place(window_id: u64, area: Rect) fails { Error }
+    fn minimize(window_id: u64) fails { Error }
+    fn maximize(window_id: u64) fails { Error }
+    /// Asks a window to close, like its X button. The program may ask the user to save first.
+    fn close(window_id: u64) fails { Error }
+    /// A picture of part of the screen. The area must be on the desktop.
+    fn capture(area: Rect) -> Picture fails { Error }
+}
+
+/// The front-most window whose title or program contains `text`. Capital letters don't matter.
+pub fn find_window(text: str) -> Option<Window> needs { Desktop } fails { Error } {
+    for window in Desktop.windows()? {
+        if window.mentions(text) { return .Some(window.clone()) }
+    }
+    .None
+}
+
+/// Whether the window's title or program contains `text`. Capital letters don't matter.
+pub fn Window.mentions(window: Window, text: str) -> bool {
+    let want = std.text.lower(text)
+    std.text.lower(window.title).contains(want) || std.text.lower(window.program).contains(want)
+}
+
+/// Waits for a window like `find_window` does. `.None` if none appears in time.
+pub fn wait_for_window(text: str, timeout: std.time.Duration) -> Option<Window>
+    needs { Desktop, std.sys.Clock } fails { Error } {
+    let left = timeout.ns
+    while true {
+        if find_window(text)? is .Some(window) { return .Some(window.clone()) }
+        if left <= 0 { return .None }
+        std.sys.Clock.sleep(std.time.Duration { ns: POLL_NS })
+        left -= POLL_NS
+    }
+    .None
+}
+
+/// Waits until a pixel has this color. False if it doesn't in time.
+pub fn wait_for_pixel(at: Point, color: Color, timeout: std.time.Duration) -> bool
+    needs { Desktop, std.sys.Clock } fails { Error } {
+    let left = timeout.ns
+    while Desktop.pixel(at.x, at.y)? != color {
+        if left <= 0 { return false }
+        std.sys.Clock.sleep(std.time.Duration { ns: POLL_NS })
+        left -= POLL_NS
+    }
+    true
+}
+
+priv const POLL_NS: i64 = 20000000
+
+/// Inserts text by pasting it, which is much faster than typing when it's long. Text that was on the
+/// clipboard is put back; anything else there, such as a picture, is lost.
+pub fn paste_text(text: str) needs { Keyboard, Clipboard, std.sys.Clock } fails { Error } {
+    let before = Clipboard.read()?
+    Clipboard.write(text)?
+    let pasted = try chord([.Control, .V])
+    // Programs read the clipboard a little after the keys arrive.
+    std.sys.Clock.sleep(std.time.millis(200))
+    if before is .Some(old) { Clipboard.write(old)? }
+    pasted?
+}
+
+/// The text selected in the program in front, or `.None` if nothing is. It presses Ctrl+C, so it
+/// treats the clipboard as `paste_text` does.
+pub fn copy_selection() -> Option<str> needs { Keyboard, Clipboard, std.sys.Clock } fails { Error } {
+    let before = Clipboard.read()?
+    Clipboard.write("")?
+    let pressed = try chord([.Control, .C])
+    let copied = ""
+    let tries: u32 = 0
+    while pressed.is_ok() && copied.is_empty() && tries < 25 {
+        std.sys.Clock.sleep(std.time.millis(20))
+        copied = Clipboard.read()? ?? ""
+        tries += 1
+    }
+    if before is .Some(old) { Clipboard.write(old)? }
+    pressed?
+    if copied.is_empty() { .None } else { .Some(copied) }
+}

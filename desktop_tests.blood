@@ -1,0 +1,122 @@
+namespace input
+
+const AREA: Rect = Rect { x: 0, y: 0, width: 800, height: 600 }
+
+fn two_windows() -> Vec<Window> {
+    [
+        Window { id: 1, title: "Inbox - Mail", program: "firefox.exe", area: AREA },
+        Window { id: 2, title: "notes.txt", program: "Notepad.exe", area: AREA },
+    ]
+}
+
+test "windows are found by title or program and brought to the front" {
+    provide { Fake } {
+        assert Desktop.active()? == .None
+        FakeControl.set_windows(two_windows())
+        assert find_window("NOTEPAD")?.is_some()
+        assert find_window("inbox")? == .Some(two_windows()[0].clone())
+        assert find_window("paint")? == .None
+        Desktop.focus(2)?
+        let .Some(front) = Desktop.active()? else { fail Error.NotListening }
+        assert front.id == 2
+        assert (try Desktop.focus(9)) == .Err(.Invalid { message: "this window is gone" })
+        assert FakeControl.sent() == [.Focus { window_id: 2 }]
+    }
+}
+
+test "waiting for a window or a color gives up in time" {
+    provide { Fake, std.sys.Clock.Test } {
+        assert wait_for_window("mail", std.time.millis(100))? == .None
+        assert std.sys.Clock.now() == 100000000
+        FakeControl.set_windows(two_windows())
+        assert wait_for_window("mail", std.time.millis(100))?.is_some()
+        let green = Color { red: 0, green: 255, blue: 0 }
+        assert !wait_for_pixel(Point { x: 5, y: 6 }, green, std.time.millis(50))?
+        FakeControl.set_pixel(5, 6, green)
+        assert wait_for_pixel(Point { x: 5, y: 6 }, green, std.time.millis(50))?
+        assert (try Desktop.pixel(-1, 0)).is_err()
+    }
+}
+
+test "pasting puts the clipboard back" {
+    provide { Fake, std.sys.Clock.Test } {
+        Clipboard.write("mine")?
+        paste_text("long text")?
+        assert FakeControl.sent().contains(.Paste { text: "long text" })
+        assert Clipboard.read()? == .Some("mine")
+        FakeControl.fail_next(.Blocked)
+        assert (try paste_text("again")) == .Err(.Blocked)
+        assert Clipboard.read()? == .Some("mine")
+    }
+}
+
+test "copying a selection puts the clipboard back" {
+    provide { Fake, std.sys.Clock.Test } {
+        Clipboard.write("mine")?
+        assert copy_selection()? == .None
+        FakeControl.select_text("chosen")
+        assert copy_selection()? == .Some("chosen")
+        assert Clipboard.read()? == .Some("mine")
+    }
+}
+
+test "idle time and monitors" {
+    provide { Fake } {
+        FakeControl.set_idle_ms(60000)
+        assert Desktop.idle_ms()? == 60000
+        assert Desktop.monitors()?[0].usable == (Rect { x: 0, y: 0, width: 1920, height: 1080 })
+    }
+}
+
+/// Feeds each character as a key press. `<` stands for Backspace, `^` for an arrow key.
+fn typing(mut expander: Expander, text: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for character in text.chars() {
+        let c: u32 = character
+        let event = match c {
+            60 => Event { action: .KeyDown { key: .Backspace, repeat: false } },
+            94 => Event { action: .KeyDown { key: .Left, repeat: false } },
+            _ => Event { action: .KeyDown { key: .A, repeat: false }, character: .Some(c) },
+        }
+        if expander.feed(event) is .Some(match_found) { found.push(match_found.text.clone()) }
+    }
+    found
+}
+
+fn signatures() -> Expander {
+    let expander = Expander.new()
+    expander.add(":sig", "Ada")
+    expander.add("é!", "accent")
+    expander.add("ig", "short")
+    expander
+}
+
+test "an expander finds what was typed" {
+    let expander = signatures()
+    assert typing(mut expander, "hello :sig and :sig") == ["Ada", "Ada"]
+    // The longest one wins, and a corrected mistake still counts.
+    assert typing(mut expander, "big") == ["short"]
+    assert typing(mut expander, ":sx<ig") == ["Ada"]
+    assert typing(mut expander, "éx<!") == ["accent"]
+    assert typing(mut expander, "é<!") == Vec<str>.new()
+    // Moving the cursor starts over.
+    assert typing(mut expander, ":s^ig") == ["short"]
+    expander.add(":sig", "Grace")
+    assert typing(mut expander, ":sig") == ["Grace"]
+}
+
+test "an expander ignores what programs type" {
+    let expander = signatures()
+    for c in [105u32, 103] {
+        assert expander.feed(Event { action: .KeyDown { key: .A, repeat: false }, character: .Some(c), injected: true }) == .None
+    }
+}
+
+test "replacing deletes the abbreviation first" {
+    provide { Fake } {
+        Expansion { trigger: "é!", text: "accent" }.replace()?
+        let back: Sent = .KeyDown { key: .Backspace }
+        let up: Sent = .KeyUp { key: .Backspace }
+        assert FakeControl.sent() == [back.clone(), up.clone(), back, up, .Text { text: "accent" }]
+    }
+}

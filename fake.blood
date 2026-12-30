@@ -11,6 +11,18 @@ pub enum Sent {
     ButtonUp { button: Button },
     /// In 120ths of a notch, whichever scroll call was used.
     Scroll { dx: i32, dy: i32 },
+    /// Ctrl+V was pressed with this on the clipboard. Follows the key presses.
+    Paste { text: str },
+    /// `Desktop.focus` was called.
+    Focus { window_id: u64 },
+    /// `Desktop.place` was called.
+    Place { window_id: u64, area: Rect },
+    /// `Desktop.minimize` was called.
+    Minimize { window_id: u64 },
+    /// `Desktop.maximize` was called.
+    Maximize { window_id: u64 },
+    /// `Desktop.close` was called.
+    Close { window_id: u64 },
 }
 
 priv struct FakeState {
@@ -24,12 +36,18 @@ priv struct FakeState {
     // From key code to new key code, or 0 for blocked.
     rules: Map<u32, u32>
     error: Option<Error>
+    clipboard: Option<str>
+    selection: str
+    windows: Vec<Window>
+    pixels: Map<Point, Color>
+    idle_ms: u64
 }
 
 priv fn fake_empty() -> FakeState {
     FakeState {
         sent: [], held: [], at: Point { x: 0, y: 0 }, listening: false, events: std.VecDeque.new<Event>(),
         hotkeys: Map.new<u32, Hotkey>(), fired: std.VecDeque.new<u32>(), rules: Map.new<u32, u32>(), error: .None,
+        clipboard: .None, selection: "", windows: [], pixels: Map.new<Point, Color>(), idle_ms: 0,
     }
 }
 
@@ -48,6 +66,16 @@ pub shareable service FakeControl {
     fn press_hotkey(hotkey: Hotkey)
     /// Makes the next call that sends input fail with `error`.
     fn fail_next(error: Error)
+    /// Selects text in the program in front, for Ctrl+C to copy.
+    fn select_text(text: str)
+    /// Sets the open windows, front to back.
+    fn set_windows(windows: [Window])
+    /// Colors one pixel. The rest of the screen is black.
+    fn set_pixel(x: i32, y: i32, color: Color)
+    /// Shows a picture with its top left corner here.
+    fn show_picture(picture: Picture, x: i32, y: i32)
+    /// Sets how long the user has been away.
+    fn set_idle_ms(ms: u64)
 
     /// Used by the fake layers: records one sent item.
     fn record(item: Sent) fails { Error }
@@ -75,6 +103,20 @@ pub shareable service FakeControl {
     fn clear_hotkeys()
     /// Used by the fake layers: the next pressed hotkey.
     fn take_hotkey() -> Option<u32>
+    /// Used by the fake layers: what's on the clipboard.
+    fn clipboard_text() -> Option<str>
+    /// Used by the fake layers: puts text on the clipboard.
+    fn set_clipboard(text: str)
+    /// Used by the fake layers: the open windows, front to back.
+    fn open_windows() -> Vec<Window>
+    /// Used by the fake layers: moves a window to the front. False if there is none.
+    fn raise_window(window_id: u64) -> bool
+    /// Used by the fake layers: records and does something to a window. False if there is none.
+    fn change_window(window_id: u64, change: Sent) -> bool
+    /// Used by the fake layers: one pixel's color.
+    fn pixel_at(x: i32, y: i32) -> Color
+    /// Used by the fake layers: how long the user has been away.
+    fn idle_time() -> u64
 }
 
 priv fn fake_hold(mut s: FakeState, key: Key, down: bool) {
@@ -94,6 +136,13 @@ priv fn fake_apply_rules(mut s: FakeState, event: Event) -> Option<Event> {
         _ => { s.sent.push(.KeyUp { key: new_key }); .KeyUp { key: new_key } }
     }
     .Some(Event { action, injected: true, time_ms: event.time_ms })
+}
+
+/// Does what programs do for Ctrl+C and Ctrl+V.
+priv fn fake_clipboard_keys(mut s: FakeState, key: Key) {
+    if !s.held.contains(.Control) && !s.held.contains(.LeftControl) && !s.held.contains(.RightControl) { return }
+    if key == .C && !s.selection.is_empty() { s.clipboard = .Some(s.selection.clone()) }
+    if key == .V { if s.clipboard is .Some(text) { s.sent.push(.Paste { text: text.clone() }) } }
 }
 
 priv fn clamp_to(value: i32, size: i32) -> i32 { std.num.clamp(value, 0, size - 1) }
@@ -133,6 +182,7 @@ pub layer FakeControl.Memory: FakeControl {
                 _ => {}
             }
             s.sent.push(item.clone())
+            if item is .KeyDown { key } { fake_clipboard_keys(mut s, key) }
         }
     }
     fn point_to(x: i32, y: i32) fails { Error } {
@@ -180,6 +230,64 @@ pub layer FakeControl.Memory: FakeControl {
         std.sync.Shared.with_mutex(state) { mut s => { s.hotkeys.clear(); s.fired.clear() } }
     }
     fn take_hotkey() -> Option<u32> { std.sync.Shared.with_mutex(state) { mut s => s.fired.pop_front() } }
+    fn select_text(text: str) { std.sync.Shared.with_mutex(state) { mut s => s.selection = text.clone() } }
+    fn set_windows(windows: [Window]) {
+        std.sync.Shared.with_mutex(state) { mut s => s.windows = [w.clone() for w in windows] }
+    }
+    fn set_pixel(x: i32, y: i32, color: Color) {
+        std.sync.Shared.with_mutex(state) { mut s => s.pixels.insert(Point { x, y }, color) }
+    }
+    fn show_picture(picture: Picture, x: i32, y: i32) {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            for down in 0..picture.height {
+                for along in 0..picture.width {
+                    if picture.color_at(along, down) is .Some(color) {
+                        s.pixels.insert(Point { x: x + along.to_i32(), y: y + down.to_i32() }, color)
+                    }
+                }
+            }
+        }
+    }
+    fn change_window(window_id: u64, change: Sent) -> bool {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let changed: Vec<Window> = []
+            let found = false
+            for w in s.windows {
+                if w.id != window_id { changed.push(w.clone()) } else {
+                    found = true
+                    match change {
+                        .Close { .. } => {}
+                        .Place { area, .. } => changed.push(Window { id: w.id, title: w.title.clone(), program: w.program.clone(), area })
+                        .Maximize { .. } => changed.push(Window { id: w.id, title: w.title.clone(), program: w.program.clone(), area: FAKE_SCREEN })
+                        _ => changed.push(w.clone())
+                    }
+                }
+            }
+            s.windows = changed
+            if found { s.sent.push(change.clone()) }
+            found
+        }
+    }
+    fn set_idle_ms(ms: u64) { std.sync.Shared.with_mutex(state) { mut s => s.idle_ms = ms } }
+    fn clipboard_text() -> Option<str> { std.sync.Shared.with_mutex(state) { mut s => s.clipboard.clone() } }
+    fn set_clipboard(text: str) { std.sync.Shared.with_mutex(state) { mut s => s.clipboard = .Some(text.clone()) } }
+    fn open_windows() -> Vec<Window> { std.sync.Shared.with_mutex(state) { mut s => s.windows.clone() } }
+    fn raise_window(window_id: u64) -> bool {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let raised = [w.clone() for w in s.windows if w.id == window_id]
+            if raised.is_empty() { return false }
+            for w in s.windows { if w.id != window_id { raised.push(w.clone()) } }
+            s.windows = raised
+            s.sent.push(.Focus { window_id })
+            true
+        }
+    }
+    fn pixel_at(x: i32, y: i32) -> Color {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.pixels.lookup(Point { x, y }) ?? Color { red: 0, green: 0, blue: 0 }
+        }
+    }
+    fn idle_time() -> u64 { std.sync.Shared.with_mutex(state) { mut s => s.idle_ms } }
 }
 
 /// A keyboard that only records.
@@ -245,5 +353,53 @@ pub layer Remapper.Fake: Remapper needs { FakeControl } {
     fn clear() { FakeControl.clear_rules() }
 }
 
+/// A clipboard of its own, so tests never touch yours.
+pub layer Clipboard.Fake: Clipboard needs { FakeControl } {
+    fn read() -> Option<str> fails { Error } { FakeControl.clipboard_text() }
+    fn write(text: str) fails { Error } { FakeControl.set_clipboard(text) }
+}
+
+priv fn fake_change(window_id: u64, change: Sent) needs { FakeControl } fails { Error } {
+    if !FakeControl.change_window(window_id, change) { fail .Invalid { message: WINDOW_GONE.clone() } }
+}
+
+/// The windows, colors and idle time set through `FakeControl`, on one 1920 by 1080 monitor.
+pub layer Desktop.Fake: Desktop needs { FakeControl } {
+    fn active() -> Option<Window> fails { Error } {
+        let windows = FakeControl.open_windows()
+        if windows.is_empty() { .None } else { .Some(windows[0].clone()) }
+    }
+    fn windows() -> Vec<Window> fails { Error } { FakeControl.open_windows() }
+    fn focus(window_id: u64) fails { Error } {
+        if !FakeControl.raise_window(window_id) { fail .Invalid { message: WINDOW_GONE.clone() } }
+    }
+    fn pixel(x: i32, y: i32) -> Color fails { Error } {
+        if x < 0 || y < 0 || x >= FAKE_SCREEN.width || y >= FAKE_SCREEN.height {
+            fail .Invalid { message: "there is no pixel here" }
+        }
+        FakeControl.pixel_at(x, y)
+    }
+    fn idle_ms() -> u64 fails { Error } { FakeControl.idle_time() }
+    fn monitors() -> Vec<Monitor> fails { Error } { [Monitor { area: FAKE_SCREEN, usable: FAKE_SCREEN }] }
+    fn place(window_id: u64, area: Rect) fails { Error } { fake_change(window_id, .Place { window_id, area })? }
+    fn minimize(window_id: u64) fails { Error } { fake_change(window_id, .Minimize { window_id })? }
+    fn maximize(window_id: u64) fails { Error } { fake_change(window_id, .Maximize { window_id })? }
+    fn close(window_id: u64) fails { Error } { fake_change(window_id, .Close { window_id })? }
+    fn capture(area: Rect) -> Picture fails { Error } {
+        check_capture(area)?
+        if area.x < 0 || area.y < 0 || area.x > FAKE_SCREEN.width - area.width || area.y > FAKE_SCREEN.height - area.height {
+            fail .Invalid { message: OFF_SCREEN.clone() }
+        }
+        let pixels: Vec<u8> = []
+        for y in area.y..area.y + area.height {
+            for x in area.x..area.x + area.width {
+                let color = FakeControl.pixel_at(x, y)
+                for part in [color.red, color.green, color.blue, 255u8] { pixels.push(part) }
+            }
+        }
+        Picture { width: area.width.to_u32(), height: area.height.to_u32(), pixels }
+    }
+}
+
 /// Everything fake at once: `provide { input.Fake } { ... }`. Your real mouse never moves.
-pub layer Fake = { FakeControl.Memory, Keyboard.Fake, Mouse.Fake, Listener.Fake, Hotkeys.Fake, Remapper.Fake }
+pub layer Fake = { FakeControl.Memory, Keyboard.Fake, Mouse.Fake, Listener.Fake, Hotkeys.Fake, Remapper.Fake, Clipboard.Fake, Desktop.Fake }

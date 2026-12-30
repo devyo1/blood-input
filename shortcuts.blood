@@ -1,0 +1,124 @@
+namespace input
+
+/// Presses a shortcut written as text: `send("ctrl+shift+t")`.
+pub fn send(shortcut: str) needs { Keyboard } fails { Error } { Hotkey.parse(shortcut)?.send()? }
+
+/// Presses a hotkey's keys, as if the user had.
+pub fn Hotkey.send(hotkey: Hotkey) needs { Keyboard } fails { Error } {
+    let keys = hotkey.modifiers()
+    keys.push(hotkey.key)
+    chord(keys)?
+}
+
+/// The modifier keys that must be held, in the order Control, Alt, Shift, Windows.
+pub fn Hotkey.modifiers(hotkey: Hotkey) -> Vec<Key> {
+    let keys: Vec<Key> = []
+    if hotkey.control { keys.push(.Control) }
+    if hotkey.alt { keys.push(.Alt) }
+    if hotkey.shift { keys.push(.Shift) }
+    if hotkey.meta { keys.push(.LeftMeta) }
+    keys
+}
+
+/// The hotkey as text, which `Hotkey.parse` reads back: `"ctrl+shift+f9"`.
+pub fn Hotkey.name(hotkey: Hotkey) -> str {
+    let out = ""
+    if hotkey.control { out.push("ctrl+") }
+    if hotkey.alt { out.push("alt+") }
+    if hotkey.shift { out.push("shift+") }
+    if hotkey.meta { out.push("win+") }
+    out.push(hotkey.key.name())
+    out
+}
+
+/// Recognizes shortcuts pressed one after another, like `"ctrl+k ctrl+c"`, or a double tap, like
+/// `"shift shift"`, from the events a `Listener` returns.
+///
+/// ```rust
+/// let palette = input.Sequence.parse("shift shift")?
+/// while input.Listener.next(1000)? is .Some(event) {
+///     if palette.feed(event) { open_palette() }
+/// }
+/// ```
+pub struct Sequence {
+    priv steps: Vec<Hotkey>
+    priv max_gap_ms: u32
+    priv done: u64
+    priv last_ms: u32
+    priv held: Vec<Key>
+}
+
+/// Reads shortcuts separated by spaces. Each must follow the one before within a second.
+pub fn Sequence.parse(text: str) -> Sequence fails { Error } {
+    let steps: Vec<Hotkey> = []
+    for word in std.text.split_whitespace(text) { steps.push(Hotkey.parse(word)?) }
+    if steps.is_empty() { fail .Invalid { message: "a sequence needs at least one shortcut" } }
+    Sequence { steps, max_gap_ms: 1000, done: 0, last_ms: 0, held: [] }
+}
+
+/// The same sequence with a different longest pause between shortcuts.
+pub fn Sequence.with_max_gap(move sequence: Sequence, max_gap_ms: u32) -> Sequence {
+    sequence.max_gap_ms = max_gap_ms
+    sequence
+}
+
+/// Takes the next event. Returns true when it completes the sequence. Injected events are ignored.
+pub fn Sequence.feed(mut sequence: Sequence, event: Event) -> bool {
+    if event.injected { return false }
+    match event.action {
+        .KeyUp { key } => { sequence.held.retain { k => k != key }; false }
+        .KeyDown { key, repeat } => {
+            if repeat { return false }
+            let held = Hotkey {
+                key,
+                control: has_modifier(sequence.held, .Control),
+                alt: has_modifier(sequence.held, .Alt),
+                shift: has_modifier(sequence.held, .Shift),
+                meta: has_modifier(sequence.held, .LeftMeta),
+            }
+            if is_modifier(key) && !sequence.held.contains(key) { sequence.held.push(key) }
+            if sequence.done > 0 && elapsed_ms(sequence.last_ms, event.time_ms) > sequence.max_gap_ms { sequence.done = 0 }
+            if !matches(sequence.steps[sequence.done], held) {
+                // Pressing the modifiers of the next shortcut doesn't break the sequence.
+                if is_modifier(key) && needs_modifier(sequence.steps[sequence.done], key) { return false }
+                sequence.done = 0
+                if !matches(sequence.steps[0], held) { return false }
+            }
+            sequence.done += 1
+            sequence.last_ms = event.time_ms
+            if sequence.done < sequence.steps.len() { return false }
+            sequence.done = 0
+            true
+        }
+        // A click in between means the user has moved on.
+        .ButtonDown { .. } => { sequence.done = 0; false }
+        _ => false
+    }
+}
+
+/// The side-independent form of a modifier: `.Shift` for `.LeftShift` and `.RightShift`.
+/// Other keys are returned unchanged.
+pub fn Key.either_side(key: Key) -> Key {
+    match key {
+        .LeftShift | .RightShift => .Shift,
+        .LeftControl | .RightControl => .Control,
+        .LeftAlt | .RightAlt => .Alt,
+        .RightMeta => .LeftMeta,
+        _ => key,
+    }
+}
+
+priv fn is_modifier(key: Key) -> bool {
+    match key.either_side() { .Shift | .Control | .Alt | .LeftMeta => true, _ => false }
+}
+
+priv fn has_modifier(held: [Key], want: Key) -> bool {
+    for key in held { if key.either_side() == want { return true } }
+    false
+}
+
+priv fn needs_modifier(step: Hotkey, key: Key) -> bool { step.modifiers().contains(key.either_side()) }
+
+priv fn matches(step: Hotkey, pressed: Hotkey) -> bool {
+    step.modifiers() == pressed.modifiers() && (step.key == pressed.key || step.key == pressed.key.either_side())
+}

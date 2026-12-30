@@ -8,6 +8,14 @@ pub fn with_held(keys: [Key], body: () -> () from { body } fails E) needs { Keyb
     body()?
 }
 
+/// Waits until none of these keys is down. Call it before typing in answer to a hotkey, or the
+/// Ctrl or Alt the user is still holding turns your text into shortcuts.
+pub fn wait_for_release(keys: [Key]) needs { Listener, std.sys.Clock } {
+    for key in keys {
+        while Listener.is_down(key) { std.sys.Clock.sleep(std.time.millis(10)) }
+    }
+}
+
 /// Types text with a pause after each character, for programs that miss fast typing.
 pub fn type_slowly(text: str, pause: std.time.Duration) needs { Keyboard, std.sys.Clock } fails { Error } {
     let from: u64 = 0

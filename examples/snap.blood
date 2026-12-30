@@ -1,0 +1,49 @@
+/// Arranges windows in any program: Ctrl+Alt+Left and Right fill half the screen, Ctrl+Alt+Up fills
+/// all of it, Ctrl+Alt+Q quits.
+namespace examples.snap
+
+priv const LEFT: u32 = 1
+priv const RIGHT: u32 = 2
+priv const FULL: u32 = 3
+priv const QUIT: u32 = 4
+
+pub fn main() fails { input.Error, std.sys.IoError } {
+    provide { std.sys.Host, input.Native, input.Hotkeys.Live, input.Desktop.Live } {
+        defer input.Hotkeys.clear()
+        input.Hotkeys.add(LEFT, input.Hotkey.parse("ctrl+alt+left")?)?
+        input.Hotkeys.add(RIGHT, input.Hotkey.parse("ctrl+alt+right")?)?
+        input.Hotkeys.add(FULL, input.Hotkey.parse("ctrl+alt+up")?)?
+        input.Hotkeys.add(QUIT, input.Hotkey.parse("ctrl+alt+q")?)?
+        std.sys.Stdio.write_out("Ctrl+Alt+Left, Right and Up arrange the window in front. Ctrl+Alt+Q quits.\n")?
+        while true {
+            if input.Hotkeys.next(1000)? is .Some(id) {
+                if id == QUIT { break }
+                snap(id)?
+            }
+        }
+    }
+}
+
+fn snap(id: u32) needs { input.Desktop } fails { input.Error } {
+    let .Some(window) = input.Desktop.active()? else { return }
+    if id == FULL { input.Desktop.maximize(window.id)?; return }
+    let middle = window.area.center()
+    for monitor in input.Desktop.monitors()? {
+        if monitor.area.contains(middle) {
+            let room = monitor.usable
+            let half = room.width / 2
+            let x = if id == LEFT { room.x } else { room.x + room.width - half }
+            input.Desktop.place(window.id, input.Rect { x, y: room.y, width: half, height: room.height })?
+        }
+    }
+}
+
+test "the window in front fills the left half" {
+    provide { input.Fake } {
+        let area = input.Rect { x: 100, y: 100, width: 300, height: 200 }
+        input.FakeControl.set_windows([input.Window { id: 9, title: "Notes", program: "notes", area }])
+        snap(LEFT)?
+        assert input.Desktop.active()?.is_some()
+        assert input.Desktop.windows()?[0].area == (input.Rect { x: 0, y: 0, width: 960, height: 1080 })
+    }
+}

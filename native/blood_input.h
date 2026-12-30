@@ -16,6 +16,7 @@ enum {
     BLOOD_INPUT_BLOCKED = -6,
     BLOOD_INPUT_HOTKEY_TAKEN = -7,
     BLOOD_INPUT_NO_MEMORY = -8,
+    BLOOD_INPUT_NOTHING = -9, // no such window, or no text
 };
 
 // A key code is a Windows virtual-key code; this bit marks the numeric keypad's Enter.
@@ -45,6 +46,7 @@ typedef struct BloodInputEvent {
     int32_t delta;
     uint32_t flags;
     uint32_t time_ms;
+    uint32_t character; // what a key press types, or 0
 } BloodInputEvent;
 
 typedef struct BloodInputRect {
@@ -79,5 +81,30 @@ int32_t blood_input_hotkey_stop(void);
 int32_t blood_input_remap_set(uint32_t from, uint32_t to);
 int32_t blood_input_remap_remove(uint32_t from);
 int32_t blood_input_remap_stop(void);
+
+// Reads give the text's whole length in `len`, and write it only if it fits in `cap`.
+int32_t blood_input_clipboard_read(uint8_t *out, size_t cap, uint64_t *len);
+int32_t blood_input_clipboard_write(const uint8_t *text, size_t len);
+
+int32_t blood_input_window_active(uint64_t *id);
+// Front to back. `count` is how many there are, even if more than `cap`.
+int32_t blood_input_window_list(uint64_t *ids, size_t cap, uint64_t *count);
+int32_t blood_input_window_area(uint64_t id, BloodInputRect *out);
+int32_t blood_input_window_title(uint64_t id, uint8_t *out, size_t cap, uint64_t *len);
+int32_t blood_input_window_program(uint64_t id, uint8_t *out, size_t cap, uint64_t *len);
+int32_t blood_input_window_focus(uint64_t id);
+// `rgb` is 0xRRGGBB.
+int32_t blood_input_pixel(int32_t x, int32_t y, uint32_t *rgb);
+int32_t blood_input_idle(uint64_t *ms);
+// Two rectangles for each monitor, main one first: all of it, then the part free of taskbars.
+// `count` is how many monitors there are, even if `cap` rectangles can't hold them.
+int32_t blood_input_monitors(BloodInputRect *areas, size_t cap, uint64_t *count);
+// Moves and resizes a window so its visible edges match the rectangle.
+int32_t blood_input_window_place(uint64_t id, int32_t x, int32_t y, int32_t width, int32_t height);
+int32_t blood_input_window_minimize(uint64_t id);
+int32_t blood_input_window_maximize(uint64_t id);
+int32_t blood_input_window_close(uint64_t id);
+// Fills `out` with four bytes a pixel: red, green, blue and 255. `len` must be exactly that size.
+int32_t blood_input_capture(int32_t x, int32_t y, int32_t width, int32_t height, uint8_t *out, size_t len);
 
 #endif

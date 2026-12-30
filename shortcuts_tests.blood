@@ -1,0 +1,76 @@
+namespace input
+
+/// Feeds presses and releases written as `"+ctrl +k -k -ctrl"`, `gap` ms apart, and counts completions.
+fn completions(mut sequence: Sequence, keys: str, gap: u32) -> u64 fails { Error } {
+    let count: u64 = 0
+    let time_ms: u32 = 5000
+    for word in std.text.split_whitespace(keys) {
+        let key = Key.from_name(word[1..word.len()].clone())?
+        let action: Action = if word.byte(0) == '+' { .KeyDown { key, repeat: false } } else { .KeyUp { key } }
+        if sequence.feed(Event { action, time_ms }) { count += 1 }
+        time_ms += gap
+    }
+    count
+}
+
+test "send presses a written shortcut" {
+    provide { Fake } {
+        send("ctrl+alt+t")?
+        assert FakeControl.sent() == [
+            .KeyDown { key: .Control }, .KeyDown { key: .Alt }, .KeyDown { key: .T },
+            .KeyUp { key: .T }, .KeyUp { key: .Alt }, .KeyUp { key: .Control },
+        ]
+        assert (try send("ctrl+nokey")) == .Err(.UnknownKey { name: "nokey" })
+    }
+}
+
+test "a hotkey's name reads back" {
+    for text in ["ctrl+alt+shift+win+f12", "a", "shift+/", "alt+#200"] {
+        let hotkey = Hotkey.parse(text)?
+        assert Hotkey.parse(hotkey.name())? == hotkey
+    }
+    assert Hotkey.parse("shift+ctrl+return")?.name() == "ctrl+shift+enter"
+}
+
+test "a sequence needs every shortcut in order" {
+    let comment = Sequence.parse("ctrl+k ctrl+c")?
+    assert completions(mut comment, "+leftctrl +k -k +c -c -leftctrl", 10)? == 1
+    // Letting go of Control in between is fine, and so is the other side's.
+    assert completions(mut comment, "+leftctrl +k -k -leftctrl +rightctrl +c -c -rightctrl", 10)? == 1
+    assert completions(mut comment, "+leftctrl +k -k +x -x +c -c -leftctrl", 10)? == 0
+    assert completions(mut comment, "+k -k +c -c", 10)? == 0
+    assert completions(mut comment, "+leftctrl +leftshift +k -k +c -c -leftshift -leftctrl", 10)? == 0
+}
+
+test "a wrong key can start the sequence again" {
+    let comment = Sequence.parse("ctrl+k ctrl+c")?
+    assert completions(mut comment, "+leftctrl +k -k +k -k +c -c -leftctrl", 10)? == 1
+}
+
+test "a double tap must be quick and uninterrupted" {
+    let palette = Sequence.parse("shift shift")?.with_max_gap(300)
+    assert completions(mut palette, "+leftshift -leftshift +leftshift -leftshift", 100)? == 1
+    assert completions(mut palette, "+leftshift -leftshift +leftshift -leftshift", 200)? == 0
+    assert completions(mut palette, "+leftshift -leftshift +a -a +leftshift -leftshift", 50)? == 0
+}
+
+test "sequences ignore programs and forget after a click" {
+    let palette = Sequence.parse("a a")?
+    assert !palette.feed(Event { action: .KeyDown { key: .A, repeat: false }, time_ms: 1 })
+    assert !palette.feed(Event { action: .KeyDown { key: .A, repeat: false }, injected: true, time_ms: 2 })
+    assert !palette.feed(Event { action: .KeyDown { key: .A, repeat: true }, time_ms: 3 })
+    assert !palette.feed(Event { action: .ButtonDown { button: .Left, at: Point { x: 0, y: 0 } }, time_ms: 4 })
+    assert !palette.feed(Event { action: .KeyDown { key: .A, repeat: false }, time_ms: 5 })
+    assert palette.feed(Event { action: .KeyDown { key: .A, repeat: false }, time_ms: 6 })
+    assert (try Sequence.parse("  ")).is_err()
+}
+
+test "wait_for_release returns once the keys are up" {
+    provide { Fake, std.sys.Clock.Test } {
+        Listener.start(.Keyboard)?
+        FakeControl.emit(Event { action: .KeyDown { key: .Control, repeat: false } })
+        FakeControl.emit(Event { action: .KeyUp { key: .Control } })
+        wait_for_release([.Control, .Alt])
+        assert std.sys.Clock.now() == 0
+    }
+}

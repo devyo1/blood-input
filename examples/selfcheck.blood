@@ -1,4 +1,4 @@
-/// Checks that `input` works on this computer. It presses F23 and F24, which programs ignore, and
+/// Checks that `input` works on this computer. It taps Shift, presses a shortcut nothing uses, and
 /// moves the pointer and puts it back.
 namespace examples.selfcheck
 
@@ -24,22 +24,23 @@ struct Wrong { what: str }
 fn check_listening() needs { input.Keyboard, input.Listener } fails { Wrong, input.Error } {
     input.Listener.start(.Keyboard)?
     defer input.Listener.stop()
-    input.tap(.F24)?
+    input.tap(.LeftShift)?
     let heard: Vec<input.Action> = []
     while heard.len() < 2 {
-        let .Some(event) = input.Listener.next(2000)? else { fail Wrong { what: "F24 was sent but not heard" } }
+        let .Some(event) = input.Listener.next(2000)? else { fail Wrong { what: "Shift was sent but not heard" } }
         if event.injected { heard.push(event.action) }
     }
-    if heard != [.KeyDown { key: .F24, repeat: false }, .KeyUp { key: .F24 }] {
-        fail Wrong { what: "expected F24, heard ${heard[0]} and ${heard[1]}" }
+    if heard != [.KeyDown { key: .LeftShift, repeat: false }, .KeyUp { key: .LeftShift }] {
+        fail Wrong { what: "expected Shift, heard ${heard[0]} and ${heard[1]}" }
     }
 }
 
 fn check_hotkey() needs { input.Keyboard, input.Hotkeys } fails { Wrong, input.Error } {
-    input.Hotkeys.add(42, input.Hotkey { key: .F23 })?
+    let hotkey = input.Hotkey.parse("ctrl+alt+shift+f12")?
+    input.Hotkeys.add(42, hotkey)?
     defer input.Hotkeys.clear()
-    input.tap(.F23)?
-    if input.Hotkeys.next(2000)? != .Some(42) { fail Wrong { what: "the F23 hotkey didn't fire" } }
+    hotkey.send()?
+    if input.Hotkeys.next(2000)? != .Some(42) { fail Wrong { what: "the hotkey didn't fire" } }
 }
 
 fn check_pointer() needs { input.Mouse } fails { Wrong, input.Error } {
