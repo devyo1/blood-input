@@ -18,7 +18,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install Blood
         shell: pwsh
         run: |
@@ -43,7 +43,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - run: sudo apt-get update && sudo apt-get install -y xvfb openbox xclip libx11-dev libxi-dev libxtst-dev libxss-dev libxinerama-dev
       - name: Check the real X11 calls
         run: |
@@ -54,7 +54,7 @@ jobs:
           timeout 90 xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" sh -c 'for i in $(seq 25); do ./live text || exit 1; done' || status=1
           timeout 60 xvfb-run -a sh -c 'openbox & sleep 2; ./live windows' || status=1
           exit $status
-      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.28
+      - uses: anomalyco/blood/.github/actions/setup-blood@c3b7430d145ebedb7248e0b92a86780d14c8c211 # v0.0.28
         if: ${{ !cancelled() }}
       - run: blood check
         if: ${{ !cancelled() }}
