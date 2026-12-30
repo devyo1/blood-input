@@ -130,6 +130,36 @@ static void check_pointer(void) {
     blood_input_mouse_move_to(home.x, home.y);
 }
 
+// Needs -DBLOOD_INPUT_TEST_REMAP, which lets rules act on sent keys; nothing can fake a physical press.
+static void check_remap(void) {
+#ifdef BLOOD_INPUT_TEST_REMAP
+    BloodInputEvent event;
+    CHECK("listen for remaps", blood_input_listen_start(1) == BLOOD_INPUT_OK);
+    CHECK("swap F23 and F24", blood_input_remap_set(VK_F23, VK_F24) == BLOOD_INPUT_OK
+        && blood_input_remap_set(VK_F24, VK_F23) == BLOOD_INPUT_OK);
+    blood_input_key(VK_F23, 1);
+    CHECK("F23 became F24", blood_input_listen_next(&event, 2000) == BLOOD_INPUT_OK && event.kind == BLOOD_INPUT_KEY_DOWN && event.code == VK_F24);
+    CHECK("remove the rule while held", blood_input_remap_remove(VK_F23) == BLOOD_INPUT_OK);
+    blood_input_key(VK_F23, 0);
+    CHECK("the release still matches the press", blood_input_listen_next(&event, 2000) == BLOOD_INPUT_OK && event.kind == BLOOD_INPUT_KEY_UP && event.code == VK_F24);
+    CHECK("block F22", blood_input_remap_set(VK_F22, 0) == BLOOD_INPUT_OK);
+    blood_input_key(VK_F22, 1);
+    blood_input_key(VK_F22, 0);
+    CHECK("F22 does nothing", blood_input_listen_next(&event, 200) == BLOOD_INPUT_TIMEOUT);
+    blood_input_key(VK_F24, 1);
+    CHECK("F24 became F23", blood_input_listen_next(&event, 2000) == BLOOD_INPUT_OK && event.code == VK_F23);
+    CHECK("stop while held", blood_input_remap_stop() == BLOOD_INPUT_OK);
+    CHECK("stopping let F23 go", blood_input_listen_next(&event, 2000) == BLOOD_INPUT_OK && event.kind == BLOOD_INPUT_KEY_UP && event.code == VK_F23);
+    blood_input_key(VK_F24, 0);
+    CHECK("keys are normal again", blood_input_listen_next(&event, 2000) == BLOOD_INPUT_OK && event.code == VK_F24);
+    CHECK("bad rule refused", blood_input_remap_set(0, VK_F24) == BLOOD_INPUT_INVALID);
+    blood_input_listen_stop();
+#else
+    printf("skip  remapping: build with -DBLOOD_INPUT_TEST_REMAP\n");
+    skips++;
+#endif
+}
+
 static int clicks, wheel;
 
 static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM w, LPARAM l) {
@@ -191,6 +221,7 @@ int main(void) {
     check_keyboard();
     check_stop_wakes();
     check_hotkeys();
+    check_remap();
     check_pointer();
     check_window();
     printf("%s: %d failed, %d skipped\n", failures ? "FAILED" : "PASSED", failures, skips);

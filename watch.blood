@@ -88,6 +88,22 @@ pub shareable service Hotkeys {
     fn clear()
 }
 
+/// Changes what physical keys do, in every program. Input sent by programs is left alone, so rules
+/// never feed each other: swapping two keys works.
+///
+/// Rules last until removed, `clear`, or the program ends. Ctrl+Alt+Delete always works. A `Listener`
+/// may see the original key, the new one marked `injected`, or both.
+pub shareable service Remapper {
+    /// Makes `from` act as `to`.
+    fn remap(from_key: Key, to_key: Key) fails { Error }
+    /// Makes a key do nothing.
+    fn block(key: Key) fails { Error }
+    /// Gives a key its normal meaning back.
+    fn restore(key: Key) fails { Error }
+    /// Removes every rule and lets go of any key a rule is holding.
+    fn clear()
+}
+
 priv const NO_SUCH_HOTKEY: str = "no hotkey has this id"
 
 priv fn check_hotkey_id(id: u32) fails { Error } {

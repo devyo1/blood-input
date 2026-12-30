@@ -25,7 +25,7 @@ Blood is pre-alpha and changes often. This version is built and tested with Bloo
 ## Install
 
 ```sh
-blood pkg add github:devyo1/blood-input@v0.1.0 --name input --caps Clock --allow-ffi
+blood pkg add github:devyo1/blood-input@v0.2.0 --name input --caps Clock --allow-ffi
 ```
 
 `--caps Clock` lets it pause between actions. `--allow-ffi` lets it call the operating system through a small C file in [`native/`](native/). On Windows you also need Clang 16 or newer and the Visual Studio C++ tools, as for Blood itself.
@@ -46,6 +46,7 @@ pub fn main() fails { input.Error } {
 |---|---|
 | `input.Control` | `Keyboard`, `Mouse` |
 | `input.Watching` | `Listener`, `Hotkeys` |
+| `input.Remapper.Live` | `Remapper` |
 | `input.Fake` | All of them, in tests. Doesn't need `input.Native` |
 
 ### Send
@@ -73,6 +74,16 @@ while true {
     if input.Hotkeys.next(1000)? is .Some(1) { insert_date()? }
 }
 ```
+
+### Remap and block keys
+
+```rust
+input.Remapper.remap(.CapsLock, .Escape)?
+defer input.Remapper.clear()
+input.Remapper.block(.LeftMeta)?
+```
+
+Rules change what physical keys do in every program. They end with your program.
 
 ### Watch
 
@@ -118,6 +129,7 @@ From a clone of this repository:
 blood run examples.selfcheck.main              # does it work on this computer?
 blood run examples.hotkey.main                 # shortcuts that work in any program
 blood run examples.macro.main -- record a.txt  # a macro recorder
+blood run examples.remap.main                  # Caps Lock as Escape
 blood run examples.events.main                 # print clicks and scrolls
 ```
 
@@ -140,7 +152,7 @@ blood check && blood lint && blood test
 The tests use the fakes, so they're safe to run anywhere. [`tests/live_win.c`](tests/live_win.c) checks the real Windows calls: it presses F23 and F24, moves your pointer and types into its own window.
 
 ```sh
-clang -std=c11 tests/live_win.c native/blood_input_win.c -luser32 -o live.exe && ./live.exe
+clang -std=c11 -DBLOOD_INPUT_TEST_REMAP tests/live_win.c native/blood_input_win.c -luser32 -o live.exe && ./live.exe
 ```
 
 [MIT](LICENSE)

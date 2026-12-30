@@ -37,5 +37,5 @@ jobs:
           done
       - name: Check the real system calls
         run: |
-          clang -std=c11 -Wall -Wextra -Werror tests/live_win.c native/blood_input_win.c -luser32 -o live.exe
+          clang -std=c11 -Wall -Wextra -Werror -DBLOOD_INPUT_TEST_REMAP tests/live_win.c native/blood_input_win.c -luser32 -o live.exe
           ./live.exe

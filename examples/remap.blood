@@ -1,0 +1,16 @@
+/// Makes Caps Lock act as Escape and blocks the left Windows key until you press Ctrl+Alt+Q.
+namespace examples.remap
+
+priv const QUIT: u32 = 1
+
+pub fn main() fails { input.Error, std.sys.IoError } {
+    provide { std.sys.Host, input.Native, input.Remapper.Live, input.Hotkeys.Live } {
+        input.Hotkeys.add(QUIT, input.Hotkey.parse("ctrl+alt+q")?)?
+        defer input.Hotkeys.clear()
+        input.Remapper.remap(.CapsLock, .Escape)?
+        defer input.Remapper.clear()
+        input.Remapper.block(.LeftMeta)?
+        std.sys.Stdio.write_out("Caps Lock is now Escape and the left Windows key is off. Ctrl+Alt+Q quits.\n")?
+        while input.Hotkeys.next(1000)?.is_none() {}
+    }
+}

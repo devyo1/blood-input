@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.0
+
+- `Remapper` turns one key into another, or blocks it, in every program (Windows).
+
 ## 0.1.0
 
 - Send: keys, chords, text in any language, pointer moves, clicks, drags and scrolling.

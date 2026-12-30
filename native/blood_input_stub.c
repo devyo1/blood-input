@@ -18,3 +18,6 @@ int32_t blood_input_hotkey_add(uint32_t id, uint32_t modifiers, uint32_t code) {
 int32_t blood_input_hotkey_remove(uint32_t id) { (void)id; return BLOOD_INPUT_UNSUPPORTED; }
 int32_t blood_input_hotkey_next(uint32_t *id, uint32_t timeout_ms) { (void)id; (void)timeout_ms; return BLOOD_INPUT_UNSUPPORTED; }
 int32_t blood_input_hotkey_stop(void) { return BLOOD_INPUT_UNSUPPORTED; }
+int32_t blood_input_remap_set(uint32_t from, uint32_t to) { (void)from; (void)to; return BLOOD_INPUT_UNSUPPORTED; }
+int32_t blood_input_remap_remove(uint32_t from) { (void)from; return BLOOD_INPUT_UNSUPPORTED; }
+int32_t blood_input_remap_stop(void) { return BLOOD_INPUT_UNSUPPORTED; }

@@ -580,3 +580,126 @@ int32_t blood_input_hotkey_stop(void) {
     ReleaseSRWLockExclusive(&hotkey_life);
     return status;
 }
+
+// ---- Remapping --------------------------------------------------------------------------------
+
+#define REMAP_NONE 0
+#define REMAP_BLOCK 0xFFFF
+// Marks our own replacements, so a rule never acts on another rule's output.
+#define REMAP_MARK ((ULONG_PTR)0x42494E50)
+
+static SRWLOCK remap_life = SRWLOCK_INIT;
+static HANDLE remap_thread;
+static DWORD remap_thread_id;
+static volatile LONG remap_rules[512];       // REMAP_NONE, REMAP_BLOCK or the new key code
+static LONG remap_held[512];                 // what each held key was turned into; hook thread only
+
+static void send_replacement(LONG target, bool down) {
+    if (target == REMAP_NONE || target == REMAP_BLOCK) return;
+    INPUT input = key_input((uint32_t)target, down);
+    input.ki.dwExtraInfo = REMAP_MARK;
+    SendInput(1, &input, sizeof input);
+}
+
+static LRESULT CALLBACK remap_hook(int action, WPARAM message, LPARAM param) {
+    if (action == HC_ACTION) {
+        const KBDLLHOOKSTRUCT *info = (const KBDLLHOOKSTRUCT *)param;
+#ifdef BLOOD_INPUT_TEST_REMAP
+        bool physical = info->dwExtraInfo != REMAP_MARK; // a test can only send, never press
+#else
+        bool physical = (info->flags & LLKHF_INJECTED) == 0;
+#endif
+        if (physical) {
+            uint32_t code = info->vkCode & 0xFFu;
+            if (code == VK_RETURN && (info->flags & LLKHF_EXTENDED)) code |= BLOOD_INPUT_KEY_EXTENDED;
+            bool up = (info->flags & LLKHF_UP) != 0;
+            // A release follows what the press did, even if the rule has changed since.
+            LONG target = remap_held[code];
+            if (!up && target == REMAP_NONE) target = InterlockedCompareExchange(&remap_rules[code], 0, 0);
+            if (target != REMAP_NONE) {
+                remap_held[code] = up ? REMAP_NONE : target;
+                send_replacement(target, !up);
+                return 1;
+            }
+        }
+    }
+    return CallNextHookEx(NULL, action, message, param);
+}
+
+static DWORD WINAPI remap_main(LPVOID param) {
+    ListenStart *start = param;
+    MSG message;
+    PeekMessageW(&message, NULL, WM_USER, WM_USER, PM_NOREMOVE);
+    memset(remap_held, 0, sizeof remap_held);
+    SetLastError(0);
+    HHOOK hook = SetWindowsHookExW(WH_KEYBOARD_LL, remap_hook, GetModuleHandleW(NULL), 0);
+    start->status = hook != NULL ? BLOOD_INPUT_OK : last_error();
+    SetEvent(start->ready);
+    if (hook == NULL) return 0;
+    while (GetMessageW(&message, NULL, 0, 0) > 0) {
+    }
+    UnhookWindowsHookEx(hook);
+    for (uint32_t code = 0; code < 512; code++) send_replacement(remap_held[code], false);
+    return 0;
+}
+
+static int32_t start_remap(void) {
+    if (remap_thread != NULL) return BLOOD_INPUT_OK;
+    ListenStart start = {0, BLOOD_INPUT_OK, CreateEventW(NULL, TRUE, FALSE, NULL)};
+    if (start.ready == NULL) return last_error();
+    HANDLE thread = CreateThread(NULL, 0, remap_main, &start, 0, &remap_thread_id);
+    if (thread == NULL) {
+        start.status = last_error();
+    } else {
+        WaitForSingleObject(start.ready, INFINITE);
+        if (start.status == BLOOD_INPUT_OK) {
+            remap_thread = thread;
+        } else {
+            WaitForSingleObject(thread, INFINITE);
+            CloseHandle(thread);
+        }
+    }
+    CloseHandle(start.ready);
+    return start.status;
+}
+
+// Hooks report which Shift, Control or Alt was pressed, so a rule for either means both.
+static void write_rule(uint32_t from, LONG rule) {
+    uint32_t left = from == VK_SHIFT ? VK_LSHIFT : from == VK_CONTROL ? VK_LCONTROL : from == VK_MENU ? VK_LMENU : 0;
+    if (left != 0) {
+        InterlockedExchange(&remap_rules[left], rule);
+        InterlockedExchange(&remap_rules[left + 1], rule);
+    } else {
+        InterlockedExchange(&remap_rules[from], rule);
+    }
+}
+
+int32_t blood_input_remap_set(uint32_t from, uint32_t to) {
+    if (!is_key(from) || (to != 0 && !is_key(to))) return BLOOD_INPUT_INVALID;
+    AcquireSRWLockExclusive(&remap_life);
+    int32_t status = start_remap();
+    if (status == BLOOD_INPUT_OK) write_rule(from, to == 0 ? REMAP_BLOCK : (LONG)to);
+    ReleaseSRWLockExclusive(&remap_life);
+    return status;
+}
+
+int32_t blood_input_remap_remove(uint32_t from) {
+    if (!is_key(from)) return BLOOD_INPUT_INVALID;
+    write_rule(from, REMAP_NONE);
+    return BLOOD_INPUT_OK;
+}
+
+int32_t blood_input_remap_stop(void) {
+    AcquireSRWLockExclusive(&remap_life);
+    int32_t status = BLOOD_INPUT_NOT_RUNNING;
+    if (remap_thread != NULL) {
+        for (uint32_t code = 0; code < 512; code++) InterlockedExchange(&remap_rules[code], REMAP_NONE);
+        PostThreadMessageW(remap_thread_id, WM_QUIT, 0, 0);
+        WaitForSingleObject(remap_thread, INFINITE);
+        CloseHandle(remap_thread);
+        remap_thread = NULL;
+        status = BLOOD_INPUT_OK;
+    }
+    ReleaseSRWLockExclusive(&remap_life);
+    return status;
+}

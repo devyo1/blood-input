@@ -132,3 +132,27 @@ test "stopping a replay lets go of everything" {
         ]
     }
 }
+
+test "remapped keys change, swapped keys don't loop, and programs' input is left alone" {
+    provide { Fake } {
+        Listener.start(.Keyboard)?
+        Remapper.remap(.CapsLock, .Escape)?
+        Remapper.remap(.Escape, .CapsLock)?
+        Remapper.block(.F1)?
+        FakeControl.emit(key_event(.CapsLock, true, 1))
+        FakeControl.emit(key_event(.Escape, false, 2))
+        FakeControl.emit(key_event(.F1, true, 3))
+        FakeControl.emit(Event { action: .KeyUp { key: .CapsLock }, injected: true, time_ms: 4 })
+        assert FakeControl.sent() == [.KeyDown { key: .Escape }, .KeyUp { key: .CapsLock }]
+        assert Listener.next(0)? == .Some(Event { action: .KeyDown { key: .Escape, repeat: false }, injected: true, time_ms: 1 })
+        assert Listener.next(0)? == .Some(Event { action: .KeyUp { key: .CapsLock }, injected: true, time_ms: 2 })
+        assert Listener.next(0)? == .Some(Event { action: .KeyUp { key: .CapsLock }, injected: true, time_ms: 4 })
+        assert Listener.next(0)? == .None
+        Remapper.restore(.CapsLock)?
+        FakeControl.emit(key_event(.CapsLock, true, 5))
+        assert Listener.next(0)? == .Some(key_event(.CapsLock, true, 5))
+        Remapper.clear()
+        FakeControl.emit(key_event(.F1, true, 6))
+        assert Listener.next(0)? == .Some(key_event(.F1, true, 6))
+    }
+}

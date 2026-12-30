@@ -75,4 +75,9 @@ int32_t blood_input_hotkey_remove(uint32_t id);
 int32_t blood_input_hotkey_next(uint32_t *id, uint32_t timeout_ms);
 int32_t blood_input_hotkey_stop(void);
 
+// While any rule is set, physical presses of `from` become `to`, or nothing when `to` is 0.
+int32_t blood_input_remap_set(uint32_t from, uint32_t to);
+int32_t blood_input_remap_remove(uint32_t from);
+int32_t blood_input_remap_stop(void);
+
 #endif

@@ -26,6 +26,9 @@ pub shareable extern service Native {
     fn hotkey_add(id: u32, modifiers: u32, code: u32) -> i32 = "blood_input_hotkey_add"
     fn hotkey_remove(id: u32) -> i32 = "blood_input_hotkey_remove"
     fn hotkey_next(mut id: u32, timeout_ms: u32) -> i32 = "blood_input_hotkey_next"
+    fn remap_set(from_code: u32, to_code: u32) -> i32 = "blood_input_remap_set"
+    fn remap_remove(code: u32) -> i32 = "blood_input_remap_remove"
+    fn remap_stop() -> i32 = "blood_input_remap_stop"
     fn hotkey_stop() -> i32 = "blood_input_hotkey_stop"
 }
 
@@ -144,6 +147,16 @@ pub layer Hotkeys.Live: Hotkeys needs { Native } {
         .Some(id)
     }
     fn clear() { let _ = Native.hotkey_stop() }
+}
+
+/// Changes the real keyboard. Not part of `Watching`; provide it by name.
+pub layer Remapper.Live: Remapper needs { Native } {
+    fn remap(from_key: Key, to_key: Key) fails { Error } {
+        check(Native.remap_set(from_key.code(), to_key.code()), "this key cannot be remapped")?
+    }
+    fn block(key: Key) fails { Error } { check(Native.remap_set(key.code(), 0), "this key cannot be blocked")? }
+    fn restore(key: Key) fails { Error } { check(Native.remap_remove(key.code()), "this key cannot be remapped")? }
+    fn clear() { let _ = Native.remap_stop() }
 }
 
 /// Real sending: `provide { input.Native, input.Control } { ... }`.

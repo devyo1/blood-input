@@ -1,7 +1,7 @@
 /// `input`: control and watch the keyboard and mouse. `native/` holds the operating-system code.
 Package {
     name: "input"
-    version: "0.1.0"
+    version: "0.2.0"
     // Only for the pauses in `type_slowly`, `glide_to` and `replay`.
     caps: [.Clock]
     ffi: Ffi {
