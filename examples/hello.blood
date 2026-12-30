@@ -1,0 +1,11 @@
+/// Types a line into whichever window is in front. You have three seconds to pick one.
+namespace examples.hello
+
+pub fn main() fails { input.Error, std.sys.IoError } {
+    provide { std.sys.Host, input.Native, input.Control } {
+        std.sys.Stdio.write_out("Click into a text editor. Typing in 3 seconds...\n")?
+        std.sys.Clock.sleep(std.time.millis(3000))
+        input.Keyboard.type_text("Hello from Blood! 👋")?
+        input.tap(.Enter)?
+    }
+}

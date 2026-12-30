@@ -1,0 +1,95 @@
+namespace input
+
+/// Something the user, or a program, did with the keyboard or mouse.
+@derive(Copy, Eq, Show)
+pub enum Action {
+    KeyDown { key: Key, repeat: bool },
+    KeyUp { key: Key },
+    MouseMove { at: Point },
+    ButtonDown { button: Button, at: Point },
+    ButtonUp { button: Button, at: Point },
+    /// Wheel movement in 120ths of a notch: up and right are positive.
+    Scroll { dx: i32, dy: i32, at: Point },
+}
+
+/// An `Action` with when and how it happened.
+@derive(Copy, Eq, Show)
+pub struct Event {
+    pub action: Action
+    /// Whether a program sent this, rather than a person. Use it to ignore your own input.
+    pub injected: bool = false
+    /// Milliseconds on the system's own clock. Only the difference between two events means anything.
+    pub time_ms: u32 = 0
+}
+
+/// What `Listener.start` should watch. Ask only for what you need.
+@derive(Copy, Eq, Show)
+pub enum Watch { Keyboard, Mouse, All }
+
+/// Watches input going to every program. Events are only observed, never blocked or changed.
+///
+/// This can see everything the user types, including passwords. Tell people when it's on, and use
+/// `Hotkeys` instead if you only need a shortcut.
+///
+/// One program has one listener. Up to 4096 events wait for `next`; see `dropped`.
+pub shareable service Listener {
+    /// Starts watching.
+    fn start(watch: Watch) fails { Error }
+    /// The next event, or `.None` if none arrives within `timeout_ms`.
+    fn next(timeout_ms: u32) -> Option<Event> fails { Error }
+    /// Stops watching and forgets waiting events. Does nothing if not listening.
+    fn stop()
+    /// Whether a key is down right now. Works without `start`.
+    fn is_down(key: Key) -> bool
+    /// How many events were lost since `start` because `next` wasn't called often enough.
+    fn dropped() -> u64
+}
+
+/// A key with the modifiers that must be held.
+@derive(Copy, Eq, Show)
+pub struct Hotkey {
+    pub key: Key
+    pub control: bool = false
+    pub alt: bool = false
+    pub shift: bool = false
+    /// The Windows key.
+    pub meta: bool = false
+}
+
+/// Reads a hotkey such as `"ctrl+shift+f9"`. The last part is the key; the rest are modifiers.
+pub fn Hotkey.parse(text: str) -> Hotkey fails { Error } {
+    let parts = text.split("+")
+    let last = parts.len() - 1
+    let hotkey = Hotkey { key: Key.from_name(parts[last])? }
+    for i in 0..last {
+        match Key.from_name(parts[i])? {
+            .Control => { hotkey.control = true }
+            .Alt => { hotkey.alt = true }
+            .Shift => { hotkey.shift = true }
+            .LeftMeta => { hotkey.meta = true }
+            _ => fail .Invalid { message: "only ctrl, alt, shift and win can come before the key" }
+        }
+    }
+    hotkey
+}
+
+/// Shortcuts that work whichever program is in front. The chosen keys no longer reach that program,
+/// and nothing else the user types is seen.
+pub shareable service Hotkeys {
+    /// Claims a hotkey. `next` returns `id` when it's pressed. Give each hotkey its own `id`,
+    /// from 1 to 49151.
+    fn add(id: u32, hotkey: Hotkey) fails { Error }
+    /// Gives a hotkey back.
+    fn remove(id: u32) fails { Error }
+    /// The `id` of the next hotkey pressed, or `.None` if none is within `timeout_ms`.
+    /// Also `.None`, at once, when no hotkey was ever added.
+    fn next(timeout_ms: u32) -> Option<u32> fails { Error }
+    /// Gives every hotkey back.
+    fn clear()
+}
+
+priv const NO_SUCH_HOTKEY: str = "no hotkey has this id"
+
+priv fn check_hotkey_id(id: u32) fails { Error } {
+    if id == 0 || id > 49151 { fail .Invalid { message: "a hotkey id must be 1 to 49151" } }
+}

@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: 0.0.28
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Blood
+        shell: pwsh
+        run: |
+          Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD_VERSION/tools/install/install.ps1" -OutFile "$env:RUNNER_TEMP/install.ps1"
+          & "$env:RUNNER_TEMP/install.ps1" -Version $env:BLOOD_VERSION
+          "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
+      - run: blood check
+      - run: blood lint
+      - run: blood test
+      - name: Build the examples
+        run: |
+          for file in examples/*.blood; do
+            name=$(basename "$file" .blood)
+            [ "$name" = package ] || blood build "examples.$name.main" -o "$name.exe"
+          done
+      - name: Check the real system calls
+        run: |
+          clang -std=c11 -Wall -Wextra -Werror tests/live_win.c native/blood_input_win.c -luser32 -o live.exe
+          ./live.exe

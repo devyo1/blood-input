@@ -1,0 +1,229 @@
+namespace input
+
+/// One recorded action, `after_ms` milliseconds after the one before it.
+@derive(Copy, Eq, Show)
+pub struct Step { pub after_ms: u32, pub action: Action }
+
+/// Actions with their timing, to replay or save.
+///
+/// A recording holds every key pressed while it was made, so treat a saved one like the text itself.
+@derive(Eq, Show)
+pub struct Recording {
+    pub steps: Vec<Step>
+    priv last_ms: Option<u32> = .None
+}
+
+/// An empty recording.
+pub fn Recording.new() -> Recording { Recording { steps: [] } }
+
+/// Adds an event. The first event starts the clock, so it replays at once.
+pub fn Recording.push(mut r: Recording, event: Event) {
+    // The system clock wraps to zero every 49 days.
+    let after_ms: u32 = if r.last_ms is .Some(last) { elapsed_ms(last, event.time_ms) } else { 0 }
+    r.last_ms = .Some(event.time_ms)
+    r.steps.push(Step { after_ms, action: event.action })
+}
+
+@overflow(wrap)
+priv fn elapsed_ms(before: u32, after: u32) -> u32 { after - before }
+
+/// Records until `stop_key` is pressed. The stop key isn't part of the recording, and nor is input
+/// sent by programs.
+pub fn record(watch: Watch, stop_key: Key) -> Recording needs { Listener } fails { Error } {
+    if watch == .Mouse { fail .Invalid { message: "watch the keyboard too, or the stop key is never seen" } }
+    Listener.start(watch)?
+    defer Listener.stop()
+    let made = Recording.new()
+    while true {
+        if Listener.next(1000)? is .Some(event) {
+            if !event.injected {
+                if event.action is .KeyDown { key, .. } {
+                    if key == stop_key { break }
+                }
+                made.push(event)
+            }
+        }
+    }
+    made
+}
+
+/// How `replay` runs.
+@derive(Copy, Eq, Show)
+pub struct ReplayOptions {
+    /// 100 is the recorded speed, 200 twice as fast. 0 leaves out every pause.
+    pub speed_percent: u32 = 100
+}
+
+/// Plays a recording back. `should_stop` is asked before each step and during pauses; return true
+/// to end early. Returns whether it played to the end.
+///
+/// Keys and buttons still down when it ends, stops or fails are released.
+pub fn replay(recording: Recording, options: ReplayOptions, should_stop: () -> bool from { should_stop }) -> bool
+    needs { Keyboard, Mouse, std.sys.Clock } fails { Error } {
+    let keys: Vec<Key> = []
+    let buttons: Vec<Button> = []
+    let failure: Option<Error> = .None
+    let finished = true
+    for step in recording.steps {
+        let left: i64 = if options.speed_percent == 0 { 0 } else {
+            step.after_ms.to_i64() * 100 / options.speed_percent.to_i64()
+        }
+        while left > 0 && finished {
+            if should_stop() { finished = false } else {
+                let slice = std.num.min(left, 20)
+                std.sys.Clock.sleep(std.time.millis(slice))
+                left -= slice
+            }
+        }
+        if finished && should_stop() { finished = false }
+        if !finished { break }
+        try { play_step(step.action, mut keys, mut buttons)? } catch { e => { failure = .Some(e) } }
+        if failure.is_some() { break }
+    }
+    while buttons.len() > 0 {
+        try { Mouse.release(buttons[buttons.len() - 1])? } catch { e => { if failure.is_none() { failure = .Some(e) } } }
+        buttons.truncate(buttons.len() - 1)
+    }
+    while keys.len() > 0 {
+        try { Keyboard.release(keys[keys.len() - 1])? } catch { e => { if failure.is_none() { failure = .Some(e) } } }
+        keys.truncate(keys.len() - 1)
+    }
+    if move failure is .Some(e) { fail e }
+    finished
+}
+
+priv fn play_step(action: Action, mut keys: Vec<Key>, mut buttons: Vec<Button>) needs { Keyboard, Mouse } fails { Error } {
+    match action {
+        .KeyDown { key, .. } => {
+            Keyboard.press(key)?
+            if !keys.contains(key) { keys.push(key) }
+        }
+        .KeyUp { key } => {
+            Keyboard.release(key)?
+            keys.retain { k => k != key }
+        }
+        .MouseMove { at } => Mouse.move_to(at.x, at.y)?
+        .ButtonDown { button, at } => {
+            Mouse.move_to(at.x, at.y)?
+            Mouse.press(button)?
+            if !buttons.contains(button) { buttons.push(button) }
+        }
+        .ButtonUp { button, at } => {
+            Mouse.move_to(at.x, at.y)?
+            Mouse.release(button)?
+            buttons.retain { b => b != button }
+        }
+        .Scroll { dx, dy, at } => {
+            Mouse.move_to(at.x, at.y)?
+            Mouse.scroll_fine(dx, dy)?
+        }
+    }
+}
+
+priv const HEADER: str = "blood-input recording 1"
+
+/// The recording as text, one action a line, to save or edit by hand:
+///
+/// ```text
+/// blood-input recording 1
+/// 0 down ctrl
+/// 35 down c
+/// 60 up c
+/// 12 up ctrl
+/// 400 press left 640 360
+/// ```
+///
+/// Each line starts with the pause before it in milliseconds.
+pub fn Recording.to_text(r: Recording) -> str {
+    let out = HEADER.clone()
+    out.push("\n")
+    for step in r.steps {
+        let ms = step.after_ms
+        let line: str = match step.action {
+            .KeyDown { key, repeat } => if repeat { "$ms repeat ${key.name()}" } else { "$ms down ${key.name()}" },
+            .KeyUp { key } => "$ms up ${key.name()}",
+            .MouseMove { at } => "$ms move ${at.x} ${at.y}",
+            .ButtonDown { button, at } => "$ms press ${button_name(button)} ${at.x} ${at.y}",
+            .ButtonUp { button, at } => "$ms release ${button_name(button)} ${at.x} ${at.y}",
+            .Scroll { dx, dy, at } => "$ms scroll $dx $dy ${at.x} ${at.y}",
+        }
+        out.push(line)
+        out.push("\n")
+    }
+    out
+}
+
+/// A recording's text could not be read. `line` counts from 1.
+@derive(Copy, Eq, Show)
+pub struct BadRecording { pub line: u64 }
+
+/// Reads what `to_text` wrote. Blank lines and lines starting with `//` are skipped.
+pub fn Recording.from_text(text: str) -> Recording fails { BadRecording } {
+    let made = Recording.new()
+    let number: u64 = 0
+    for line in text.lines() {
+        number += 1
+        if number == 1 {
+            if line.trim() != HEADER { fail BadRecording { line: 1 } }
+        } else {
+            let words = std.text.split_whitespace(line)
+            if words.len() > 0 && !words[0].starts_with("//") {
+                if read_step(words) is .Some(step) { made.steps.push(step) } else { fail BadRecording { line: number } }
+            }
+        }
+    }
+    if number == 0 { fail BadRecording { line: 1 } }
+    made
+}
+
+priv fn read_step(words: [str]) -> Option<Step> {
+    if words.len() < 3 { return .None }
+    let ms = std.num.parse_u64(words[0]) ?? std.u64.MAX
+    if ms > std.u32.MAX.to_u64() { return .None }
+    let action: Action = match words[1] {
+        "down" | "repeat" | "up" => {
+            if words.len() != 3 { return .None }
+            let key = read_key(words[2])?
+            if words[1] == "up" { .KeyUp { key } } else { .KeyDown { key, repeat: words[1] == "repeat" } }
+        }
+        "move" => {
+            if words.len() != 4 { return .None }
+            .MouseMove { at: read_point(words[2], words[3])? }
+        }
+        "press" | "release" => {
+            if words.len() != 5 { return .None }
+            let button = read_button(words[2])?
+            let at = read_point(words[3], words[4])?
+            if words[1] == "press" { .ButtonDown { button, at } } else { .ButtonUp { button, at } }
+        }
+        "scroll" => {
+            if words.len() != 6 { return .None }
+            let by = read_point(words[2], words[3])?
+            .Scroll { dx: by.x, dy: by.y, at: read_point(words[4], words[5])? }
+        }
+        _ => return .None
+    }
+    .Some(Step { after_ms: ms.to_u32(), action })
+}
+
+priv fn read_key(name: str) -> Option<Key> {
+    (try Key.from_name(name)).ok()
+}
+
+priv fn read_i32(text: str) -> Option<i32> {
+    let n = std.num.parse_i64(text) ?? std.i64.MAX
+    if n < std.i32.MIN.to_i64() || n > std.i32.MAX.to_i64() { .None } else { .Some(n.to_i32()) }
+}
+
+priv fn read_point(x: str, y: str) -> Option<Point> { .Some(Point { x: read_i32(x)?, y: read_i32(y)? }) }
+
+priv fn button_name(button: Button) -> str {
+    match button { .Left => "left", .Right => "right", .Middle => "middle", .Back => "back", .Forward => "forward" }
+}
+
+priv fn read_button(name: str) -> Option<Button> {
+    match name {
+        "left" => .Some(.Left), "right" => .Some(.Right), "middle" => .Some(.Middle),
+        "back" => .Some(.Back), "forward" => .Some(.Forward), _ => .None,
+    }
+}

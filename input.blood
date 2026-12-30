@@ -1,0 +1,159 @@
+/// Control and watch the keyboard and mouse.
+///
+/// `Keyboard` and `Mouse` send input. `Hotkeys` and `Listener` watch it. They are separate services,
+/// so a function's `needs` shows exactly which of these it can do.
+namespace input
+
+/// Why an input call failed.
+@derive(Eq, Show)
+pub enum Error {
+    /// This operating system has no backend yet.
+    Unsupported,
+    /// The system refused the input, often because a program running as administrator is in front.
+    Blocked,
+    /// `Listener.start` was called while already listening.
+    AlreadyListening,
+    /// `Listener.next` was called before `Listener.start` or after `Listener.stop`.
+    NotListening,
+    /// Another program, or this one, already uses this hotkey.
+    HotkeyTaken,
+    /// No key has this name.
+    UnknownKey { name: str },
+    /// An argument is out of range. `message` says which.
+    Invalid { message: str },
+    /// The operating system failed with this error code.
+    System { code: i32 },
+}
+
+/// The error as a sentence to show people.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Unsupported => "keyboard and mouse control isn't available on this system yet",
+        .Blocked => "the system refused the input; a program running as administrator may be in front",
+        .AlreadyListening => "already listening",
+        .NotListening => "not listening",
+        .HotkeyTaken => "another program already uses this hotkey",
+        .UnknownKey { name } => "there is no key called \"$name\"",
+        .Invalid { message } => message.clone(),
+        .System { code } => "the system failed with error $code",
+    }
+}
+
+/// A mouse button. `Left` is the physical left button, even if the user has swapped them.
+@derive(Copy, Eq, Show)
+pub enum Button {
+    Left,
+    Right,
+    Middle,
+    /// The first side button, usually Back.
+    Back,
+    /// The second side button, usually Forward.
+    Forward,
+}
+
+/// A place on the desktop in physical pixels. It can be negative with more than one monitor.
+@derive(Copy, Eq, Show)
+pub struct Point { pub x: i32, pub y: i32 }
+
+/// A rectangle on the desktop in physical pixels.
+@derive(Copy, Eq, Show)
+pub struct Rect { pub x: i32, pub y: i32, pub width: i32, pub height: i32 }
+
+/// Sends key presses to whichever window is in front.
+pub shareable service Keyboard {
+    /// Presses a key and keeps it down until `release`.
+    fn press(key: Key) fails { Error }
+    /// Lets a key go.
+    fn release(key: Key) fails { Error }
+    /// Types text in any language, whatever the keyboard layout. Newlines press Enter and tabs press Tab.
+    fn type_text(text: str) fails { Error }
+}
+
+/// Moves and clicks the mouse.
+pub shareable service Mouse {
+    /// Moves the pointer to a place on the desktop, stopping at its edges.
+    fn move_to(x: i32, y: i32) fails { Error }
+    /// Moves the pointer by a number of pixels, stopping at the desktop's edges.
+    fn move_by(dx: i32, dy: i32) fails { Error }
+    /// Presses a button and keeps it down until `release`.
+    fn press(button: Button) fails { Error }
+    /// Lets a button go.
+    fn release(button: Button) fails { Error }
+    /// Turns the wheel by whole notches: `dy` up is positive, `dx` right is positive.
+    fn scroll(dx: i32, dy: i32) fails { Error }
+    /// Turns the wheel by 120ths of a notch, for smooth scrolling. `Listener` reports this unit.
+    fn scroll_fine(dx: i32, dy: i32) fails { Error }
+    /// Where the pointer is.
+    fn position() -> Point fails { Error }
+    /// The rectangle around every monitor.
+    fn screen() -> Rect fails { Error }
+}
+
+/// Presses and releases one key.
+pub fn tap(key: Key) needs { Keyboard } fails { Error } {
+    Keyboard.press(key)?
+    Keyboard.release(key)?
+}
+
+/// Presses keys in order, then releases them in reverse: `chord([.Control, .C])`.
+/// If a press fails, the keys already down are released before the error is returned.
+pub fn chord(keys: [Key]) needs { Keyboard } fails { Error } {
+    press_all(keys)?
+    release_all(keys)?
+}
+
+priv fn press_all(keys: [Key]) needs { Keyboard } fails { Error } {
+    for i in 0..keys.len() {
+        try { Keyboard.press(keys[i])? } catch { e => {
+            // Report the press that failed, not any trouble letting go after it.
+            let _ = let_go(keys[0..i])
+            fail e
+        } }
+    }
+}
+
+priv fn release_all(keys: [Key]) needs { Keyboard } fails { Error } {
+    if let_go(keys) is .Some(e) { fail e.clone() }
+}
+
+/// Tries every key even if one fails, so none is left stuck. Returns the first error.
+priv fn let_go(keys: [Key]) -> Option<Error> needs { Keyboard } {
+    let failure: Option<Error> = .None
+    let left = keys.len()
+    while left > 0 {
+        left -= 1
+        try { Keyboard.release(keys[left])? } catch { e => { if failure.is_none() { failure = .Some(e) } } }
+    }
+    failure
+}
+
+/// Clicks a button once where the pointer is.
+pub fn click(button: Button) needs { Mouse } fails { Error } {
+    Mouse.press(button)?
+    Mouse.release(button)?
+}
+
+/// Clicks a button twice where the pointer is.
+pub fn double_click(button: Button) needs { Mouse } fails { Error } {
+    click(button)?
+    click(button)?
+}
+
+/// Drags with a button held: moves to `from`, presses, moves to `to` and releases.
+/// The button is released even if the second move fails.
+pub fn drag(button: Button, from_point: Point, to_point: Point) needs { Mouse } fails { Error } {
+    Mouse.move_to(from_point.x, from_point.y)?
+    Mouse.press(button)?
+    let moved = try Mouse.move_to(to_point.x, to_point.y)
+    Mouse.release(button)?
+    moved?
+}
+
+// Out-of-range notch counts stay out of range here, and `check_scroll` then refuses them.
+priv fn notches(n: i32) -> i32 { std.num.clamp(n, -1001, 1001) * 120 }
+
+priv fn check_scroll(dx: i32, dy: i32) fails { Error } {
+    if dx < -120000 || dx > 120000 || dy < -120000 || dy > 120000 {
+        fail .Invalid { message: "scroll takes at most 1000 notches at a time" }
+    }
+}

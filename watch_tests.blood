@@ -1,0 +1,134 @@
+namespace input
+
+fn key_event(key: Key, down: bool, time_ms: u32) -> Event {
+    Event { action: if down { .KeyDown { key, repeat: false } } else { .KeyUp { key } }, time_ms }
+}
+
+test "a listener only hears events while listening" {
+    provide { Fake } {
+        assert (try Listener.next(0)) == .Err(.NotListening)
+        FakeControl.emit(key_event(.A, true, 1))
+        Listener.start(.All)?
+        assert (try Listener.start(.All)) == .Err(.AlreadyListening)
+        assert Listener.next(0)? == .None
+        FakeControl.emit(key_event(.B, true, 2))
+        assert Listener.next(0)? == .Some(key_event(.B, true, 2))
+        assert Listener.is_down(.B)
+        FakeControl.emit(key_event(.B, false, 3))
+        assert !Listener.is_down(.B)
+        Listener.stop()
+        assert (try Listener.next(0)) == .Err(.NotListening)
+    }
+}
+
+test "hotkeys fire by id until removed" {
+    provide { Fake } {
+        let save = Hotkey { key: .S, control: true }
+        assert Hotkeys.next(0)? == .None
+        Hotkeys.add(7, save)?
+        assert (try Hotkeys.add(8, save)) == .Err(.HotkeyTaken)
+        assert (try Hotkeys.add(0, Hotkey { key: .A })).is_err()
+        FakeControl.press_hotkey(save)
+        FakeControl.press_hotkey(Hotkey { key: .S })
+        assert Hotkeys.next(0)? == .Some(7)
+        assert Hotkeys.next(0)? == .None
+        Hotkeys.remove(7)?
+        assert (try Hotkeys.remove(7)).is_err()
+        FakeControl.press_hotkey(save)
+        assert Hotkeys.next(0)? == .None
+    }
+}
+
+fn sample() -> Recording {
+    let at = Point { x: -5, y: 40 }
+    let r = Recording.new()
+    // Starts just before the system clock wraps.
+    r.push(Event { action: .KeyDown { key: .LeftControl, repeat: false }, time_ms: std.u32.MAX - 9 })
+    r.push(Event { action: .KeyDown { key: .LeftControl, repeat: true }, time_ms: 20 })
+    r.push(Event { action: .MouseMove { at }, time_ms: 25 })
+    r.push(Event { action: .ButtonDown { button: .Back, at }, time_ms: 30 })
+    r.push(Event { action: .ButtonUp { button: .Back, at }, time_ms: 31 })
+    r.push(Event { action: .Scroll { dx: 0, dy: -120, at }, time_ms: 40 })
+    r.push(Event { action: .KeyUp { key: .LeftControl }, time_ms: 100 })
+    r
+}
+
+test "a recording keeps its timing when the clock wraps" {
+    let pauses = [s.after_ms for s in sample().steps]
+    assert pauses == [0, 30, 5, 5, 1, 9, 60]
+}
+
+test "a recording survives being saved as text" {
+    let made = sample()
+    let text = made.to_text()
+    assert text.starts_with("blood-input recording 1\n0 down leftctrl\n30 repeat leftctrl\n5 move -5 40\n")
+    let back = Recording.from_text(text)?
+    assert back.steps == made.steps
+    assert back.to_text() == text
+}
+
+test "bad recordings name the line" {
+    let start = "blood-input recording 1\n"
+    let bad: Vec<(str, u64)> = [
+        ("", 1), ("something else\n", 1), (start.clone(), 0),
+        ("${start}0 down a\n\n// note\n5 jump 1 2\n", 5), ("${start}x down a\n", 2), ("${start}0 down\n", 2),
+        ("${start}0 down nokey\n", 2), ("${start}0 move 1 99999999999\n", 2), ("${start}0 press left 1\n", 2),
+        ("${start}4294967296 down a\n", 2), ("${start}-1 down a\n", 2), ("${start}0 up a b\n", 2),
+    ]
+    for case in bad {
+        let line: u64 = try { let _ = Recording.from_text(case.0)?; 0 } catch { BadRecording { line } => line }
+        assert line == case.1
+    }
+}
+
+test "record stops at the stop key and leaves out programs' input" {
+    provide { Fake, EmitsOnStart } {
+        let made = record(.All, .Escape)?
+        assert [s.action for s in made.steps] == [.KeyDown { key: .A, repeat: false }, .KeyUp { key: .A }]
+        assert (try Listener.next(0)) == .Err(.NotListening)
+        assert (try record(.Mouse, .Escape)).is_err()
+    }
+}
+
+/// Listens, then immediately has a person type.
+layer EmitsOnStart: Listener needs { Listener, FakeControl } {
+    fn start(watch: Watch) fails { Error } {
+        Listener.start(watch)?
+        FakeControl.emit(key_event(.A, true, 10))
+        FakeControl.emit(Event { action: .KeyDown { key: .Z, repeat: false }, injected: true, time_ms: 11 })
+        FakeControl.emit(key_event(.A, false, 12))
+        FakeControl.emit(key_event(.Escape, true, 13))
+        FakeControl.emit(key_event(.B, true, 14))
+    }
+    fn next(timeout_ms: u32) -> Option<Event> fails { Error } { Listener.next(timeout_ms)? }
+    fn stop() { Listener.stop() }
+    fn is_down(key: Key) -> bool { Listener.is_down(key) }
+    fn dropped() -> u64 { Listener.dropped() }
+}
+
+test "replay sends the same actions at the chosen speed" {
+    provide { Fake, std.sys.Clock.Test } {
+        let r = Recording.from_text("blood-input recording 1\n0 down a\n100 up a\n50 press left 10 20\n0 release left 10 20\n0 scroll 0 -60 10 20\n")?
+        assert replay(r, ReplayOptions { speed_percent: 200 }) { false }?
+        assert std.sys.Clock.now() == 75000000
+        assert FakeControl.sent() == [
+            .KeyDown { key: .A }, .KeyUp { key: .A },
+            .MoveTo { x: 10, y: 20 }, .ButtonDown { button: .Left },
+            .MoveTo { x: 10, y: 20 }, .ButtonUp { button: .Left },
+            .MoveTo { x: 10, y: 20 }, .Scroll { dx: 0, dy: -60 },
+        ]
+    }
+}
+
+test "stopping a replay lets go of everything" {
+    provide { Fake, std.sys.Clock.Test } {
+        let r = Recording.from_text("blood-input recording 1\n0 down shift\n0 press left 1 1\n5000 up shift\n")?
+        let finished = replay(r, .{}) { std.sys.Clock.now() > 1000000000 }?
+        assert !finished
+        assert std.sys.Clock.now() < 1100000000
+        assert FakeControl.sent() == [
+            .KeyDown { key: .Shift }, .MoveTo { x: 1, y: 1 }, .ButtonDown { button: .Left },
+            .ButtonUp { button: .Left }, .KeyUp { key: .Shift },
+        ]
+    }
+}

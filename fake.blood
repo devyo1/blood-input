@@ -1,0 +1,210 @@
+namespace input
+
+/// One thing the program under test asked `Fake` to do.
+@derive(Eq, Show)
+pub enum Sent {
+    KeyDown { key: Key },
+    KeyUp { key: Key },
+    Text { text: str },
+    MoveTo { x: i32, y: i32 },
+    ButtonDown { button: Button },
+    ButtonUp { button: Button },
+    /// In 120ths of a notch, whichever scroll call was used.
+    Scroll { dx: i32, dy: i32 },
+}
+
+priv struct FakeState {
+    sent: Vec<Sent>
+    held: Vec<Key>
+    at: Point
+    listening: bool
+    events: std.VecDeque<Event>
+    hotkeys: Map<u32, Hotkey>
+    fired: std.VecDeque<u32>
+    error: Option<Error>
+}
+
+priv fn fake_empty() -> FakeState {
+    FakeState {
+        sent: [], held: [], at: Point { x: 0, y: 0 }, listening: false, events: std.VecDeque.new<Event>(),
+        hotkeys: Map.new<u32, Hotkey>(), fired: std.VecDeque.new<u32>(), error: .None,
+    }
+}
+
+priv const FAKE_SCREEN: Rect = Rect { x: 0, y: 0, width: 1920, height: 1080 }
+
+/// The state behind `Fake`. Tests drive it with the functions in the first group.
+pub shareable service FakeControl {
+    /// Everything sent so far, oldest first.
+    fn sent() -> Vec<Sent>
+    /// Forgets what was sent.
+    fn clear_sent()
+    /// Queues an event for `Listener.next`. Ignored unless the program is listening, as in real life.
+    fn emit(event: Event)
+    /// Presses a hotkey. Ignored unless the program has added it.
+    fn press_hotkey(hotkey: Hotkey)
+    /// Makes the next call that sends input fail with `error`.
+    fn fail_next(error: Error)
+
+    /// Used by the fake layers: records one sent item.
+    fn record(item: Sent) fails { Error }
+    /// Used by the fake layers: moves the pointer within the fake screen.
+    fn point_to(x: i32, y: i32) fails { Error }
+    /// Used by the fake layers: where the pointer is.
+    fn pointer() -> Point
+    /// Used by the fake layers: starts or stops listening. False if it was already so.
+    fn set_listening(on: bool) -> bool
+    /// Used by the fake layers: the next queued event.
+    fn take_event() -> Option<Event> fails { Error }
+    /// Whether a key is down, from what was sent and emitted.
+    fn is_held(key: Key) -> bool
+    /// Used by the fake layers: adds a hotkey.
+    fn add_hotkey(id: u32, hotkey: Hotkey) fails { Error }
+    /// Used by the fake layers: removes a hotkey. False if there was none.
+    fn remove_hotkey(id: u32) -> bool
+    /// Used by the fake layers: removes every hotkey.
+    fn clear_hotkeys()
+    /// Used by the fake layers: the next pressed hotkey.
+    fn take_hotkey() -> Option<u32>
+}
+
+priv fn fake_hold(mut s: FakeState, key: Key, down: bool) {
+    s.held.retain { k => k != key }
+    if down { s.held.push(key) }
+}
+
+priv fn clamp_to(value: i32, size: i32) -> i32 { std.num.clamp(value, 0, size - 1) }
+
+/// Fresh fake state for each `provide`.
+pub layer FakeControl.Memory: FakeControl {
+    let state: std.sync.Shared<std.sync.Mutex<FakeState>> = std.sync.Shared.new_mutex<FakeState>(fake_empty())
+    fn sent() -> Vec<Sent> { std.sync.Shared.with_mutex(state) { mut s => s.sent.clone() } }
+    fn clear_sent() { std.sync.Shared.with_mutex(state) { mut s => s.sent.clear() } }
+    fn emit(event: Event) {
+        std.sync.Shared.with_mutex(state) { mut s => {
+            match event.action {
+                .KeyDown { key, .. } => fake_hold(mut s, key, true)
+                .KeyUp { key } => fake_hold(mut s, key, false)
+                _ => {}
+            }
+            if s.listening { s.events.push_back(event) }
+        } }
+    }
+    fn press_hotkey(hotkey: Hotkey) {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            for entry in s.hotkeys.entries() {
+                if entry.1 == hotkey { s.fired.push_back(entry.0) }
+            }
+        }
+    }
+    fn fail_next(error: Error) {
+        std.sync.Shared.with_mutex(state) { mut s => s.error = .Some(error.clone()) }
+    }
+    fn record(item: Sent) fails { Error } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            if std.mem.take(mut s.error) is .Some(e) { fail e.clone() }
+            match item {
+                .KeyDown { key } => fake_hold(mut s, key, true)
+                .KeyUp { key } => fake_hold(mut s, key, false)
+                _ => {}
+            }
+            s.sent.push(item.clone())
+        }
+    }
+    fn point_to(x: i32, y: i32) fails { Error } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            if std.mem.take(mut s.error) is .Some(e) { fail e.clone() }
+            s.at = Point { x: clamp_to(x, FAKE_SCREEN.width), y: clamp_to(y, FAKE_SCREEN.height) }
+            s.sent.push(.MoveTo { x: s.at.x, y: s.at.y })
+        }
+    }
+    fn pointer() -> Point { std.sync.Shared.with_mutex(state) { mut s => s.at } }
+    fn set_listening(on: bool) -> bool {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let changed = s.listening != on
+            s.listening = on
+            if changed { s.events.clear() }
+            changed
+        }
+    }
+    fn take_event() -> Option<Event> fails { Error } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            if !s.listening { fail Error.NotListening }
+            s.events.pop_front()
+        }
+    }
+    fn is_held(key: Key) -> bool { std.sync.Shared.with_mutex(state) { mut s => s.held.contains(key) } }
+    fn add_hotkey(id: u32, hotkey: Hotkey) fails { Error } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            for entry in s.hotkeys.entries() {
+                if entry.1 == hotkey { fail Error.HotkeyTaken }
+            }
+            s.hotkeys.insert(id, hotkey)
+        }
+    }
+    fn remove_hotkey(id: u32) -> bool {
+        std.sync.Shared.with_mutex(state) { mut s => s.hotkeys.remove(id).is_some() }
+    }
+    fn clear_hotkeys() {
+        std.sync.Shared.with_mutex(state) { mut s => { s.hotkeys.clear(); s.fired.clear() } }
+    }
+    fn take_hotkey() -> Option<u32> { std.sync.Shared.with_mutex(state) { mut s => s.fired.pop_front() } }
+}
+
+/// A keyboard that only records.
+pub layer Keyboard.Fake: Keyboard needs { FakeControl } {
+    fn press(key: Key) fails { Error } { FakeControl.record(.KeyDown { key })? }
+    fn release(key: Key) fails { Error } { FakeControl.record(.KeyUp { key })? }
+    fn type_text(text: str) fails { Error } { FakeControl.record(.Text { text: text.clone() })? }
+}
+
+/// A mouse that only records, on a 1920 by 1080 screen.
+pub layer Mouse.Fake: Mouse needs { FakeControl } {
+    fn move_to(x: i32, y: i32) fails { Error } { FakeControl.point_to(x, y)? }
+    fn move_by(dx: i32, dy: i32) fails { Error } {
+        let at = FakeControl.pointer()
+        // Clamping first keeps the sum in range; the screen is far smaller than the limit.
+        let x = at.x + std.num.clamp(dx, -10000, 10000)
+        let y = at.y + std.num.clamp(dy, -10000, 10000)
+        FakeControl.point_to(x, y)?
+    }
+    fn press(button: Button) fails { Error } { FakeControl.record(.ButtonDown { button })? }
+    fn release(button: Button) fails { Error } { FakeControl.record(.ButtonUp { button })? }
+    fn scroll(dx: i32, dy: i32) fails { Error } {
+        check_scroll(notches(dx), notches(dy))?
+        FakeControl.record(.Scroll { dx: notches(dx), dy: notches(dy) })?
+    }
+    fn scroll_fine(dx: i32, dy: i32) fails { Error } {
+        check_scroll(dx, dy)?
+        FakeControl.record(.Scroll { dx, dy })?
+    }
+    fn position() -> Point fails { Error } { FakeControl.pointer() }
+    fn screen() -> Rect fails { Error } { FAKE_SCREEN }
+}
+
+/// A listener fed by `FakeControl.emit`. `next` never waits.
+pub layer Listener.Fake: Listener needs { FakeControl } {
+    fn start(_watch: Watch) fails { Error } {
+        if !FakeControl.set_listening(true) { fail .AlreadyListening }
+    }
+    fn next(_timeout_ms: u32) -> Option<Event> fails { Error } { FakeControl.take_event()? }
+    fn stop() { let _ = FakeControl.set_listening(false) }
+    fn is_down(key: Key) -> bool { FakeControl.is_held(key) }
+    fn dropped() -> u64 { 0 }
+}
+
+/// Hotkeys pressed by `FakeControl.press_hotkey`. `next` never waits.
+pub layer Hotkeys.Fake: Hotkeys needs { FakeControl } {
+    fn add(id: u32, hotkey: Hotkey) fails { Error } {
+        check_hotkey_id(id)?
+        FakeControl.add_hotkey(id, hotkey)?
+    }
+    fn remove(id: u32) fails { Error } {
+        if !FakeControl.remove_hotkey(id) { fail .Invalid { message: NO_SUCH_HOTKEY.clone() } }
+    }
+    fn next(_timeout_ms: u32) -> Option<u32> fails { Error } { FakeControl.take_hotkey() }
+    fn clear() { FakeControl.clear_hotkeys() }
+}
+
+/// Everything fake at once: `provide { input.Fake } { ... }`. Your real mouse never moves.
+pub layer Fake = { FakeControl.Memory, Keyboard.Fake, Mouse.Fake, Listener.Fake, Hotkeys.Fake }

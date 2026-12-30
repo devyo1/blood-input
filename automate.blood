@@ -1,0 +1,40 @@
+namespace input
+
+/// Runs `body` with keys held, such as Shift-clicking several places. The keys are always
+/// released afterwards, even if `body` fails.
+pub fn with_held(keys: [Key], body: () -> () from { body } fails E) needs { Keyboard } fails { Error, E } {
+    press_all(keys)?
+    defer release_all(keys)?
+    body()?
+}
+
+/// Types text with a pause after each character, for programs that miss fast typing.
+pub fn type_slowly(text: str, pause: std.time.Duration) needs { Keyboard, std.sys.Clock } fails { Error } {
+    let from: u64 = 0
+    while from < text.len() {
+        // Never cut a character in two, and keep a Windows line ending together.
+        let to = from + 1
+        while !text.is_char_boundary(to) { to += 1 }
+        if text.byte(from) == '\r' && to < text.len() && text.byte(to) == '\n' { to += 1 }
+        Keyboard.type_text(text[from..to].clone())?
+        std.sys.Clock.sleep(pause)
+        from = to
+    }
+}
+
+/// Moves the pointer in a straight line over `time`, so people can follow it and programs see it pass.
+pub fn glide_to(x: i32, y: i32, time: std.time.Duration) needs { Mouse, std.sys.Clock } fails { Error } {
+    let start = Mouse.position()?
+    let steps: i64 = std.num.clamp(time.ns / STEP_NS, 1, 10000)
+    let pause = std.time.Duration { ns: std.num.max(time.ns, 0) / steps }
+    for i in 1..=steps {
+        Mouse.move_to(between(start.x, x, i, steps), between(start.y, y, i, steps))?
+        if i < steps { std.sys.Clock.sleep(pause) }
+    }
+}
+
+priv const STEP_NS: i64 = 10000000
+
+priv fn between(start: i32, end: i32, i: i64, steps: i64) -> i32 {
+    (start.to_i64() + (end.to_i64() - start.to_i64()) * i / steps).to_i32()
+}

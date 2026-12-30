@@ -1,0 +1,6 @@
+/// Small programs that use `input`. Run one with `blood run examples.hello.main`.
+Package {
+    name: "examples"
+    caps: [.Clock, .Env, .Fs, .Stdio]
+    deps: [Dep { name: "input", caps: [.Clock], allow_ffi: true }]
+}

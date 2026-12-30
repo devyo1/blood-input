@@ -1,0 +1,54 @@
+/// A small macro recorder.
+///
+/// ```sh
+/// blood run examples.macro.main -- record demo.txt   # F8 stops
+/// blood run examples.macro.main -- play demo.txt     # F8 stops early
+/// ```
+///
+/// The file holds every key you press, so don't type passwords while recording.
+namespace examples.macro
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, input.Native, input.Control, input.Watching } {
+        let args = std.os.args()
+        try {
+            if args.len() == 2 && args[0] == "record" { record(args[1])?; 0 }
+            else if args.len() == 2 && args[0] == "play" { play(args[1])?; 0 }
+            else { std.sys.Stdio.eprintln("usage: macro record FILE | macro play FILE"); 2 }
+        } catch {
+            Failed { message } => { std.sys.Stdio.eprintln(message); 1 }
+            input.BadRecording { line } => { std.sys.Stdio.eprintln("${args[1]}: line $line isn't a recorded action"); 1 }
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("can't read or write $path"); 1 }
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("${args[1]} isn't a text file"); 1 }
+        }
+    }
+}
+
+@derive(Eq, Show)
+struct Failed { message: str }
+
+fn record(path: str) needs { input.Listener, std.sys.Fs, std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    std.sys.Stdio.write_out("Recording everything you type and click. Press F8 to stop.\n")?
+    let made = input.record(.All, .F8) catch { e => fail Failed { message: e.message() } }
+    std.sys.write_text(path, made.to_text())?
+    std.sys.Stdio.write_out("Saved ${made.steps.len()} actions to $path.\n")?
+}
+
+fn play(path: str) needs { input.Keyboard, input.Mouse, input.Listener, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    fails { Failed, input.BadRecording, std.sys.IoError, std.Malformed } {
+    let recording = input.Recording.from_text(std.sys.Fs.read_text(path)?)?
+    std.sys.Stdio.write_out("Playing in 2 seconds. Hold F8 to stop.\n")?
+    std.sys.Clock.sleep(std.time.millis(2000))
+    let finished = try { input.replay(recording, .{}) { input.Listener.is_down(.F8) }? } catch {
+        e => fail Failed { message: e.message() }
+    }
+    std.sys.Stdio.write_out(if finished { "Done.\n" } else { "Stopped.\n" })?
+}
+
+test "recording then playing sends the same keys" {
+    provide { input.Fake, std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        std.sys.write_text("demo.txt", "blood-input recording 1\n0 down a\n40 up a\n")?
+        play("demo.txt")?
+        assert input.FakeControl.sent() == [.KeyDown { key: .A }, .KeyUp { key: .A }]
+    }
+}

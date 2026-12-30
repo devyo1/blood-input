@@ -1,0 +1,30 @@
+/// Text shortcuts that work in any program: Ctrl+Alt+D types a date, Ctrl+Alt+Q quits.
+namespace examples.hotkey
+
+priv const TYPE_DATE: u32 = 1
+priv const QUIT: u32 = 2
+
+pub fn main() fails { input.Error, std.sys.IoError } {
+    provide { std.sys.Host, input.Native, input.Control, input.Watching } {
+        input.Hotkeys.add(TYPE_DATE, input.Hotkey.parse("ctrl+alt+d")?)?
+        input.Hotkeys.add(QUIT, input.Hotkey.parse("ctrl+alt+q")?)?
+        defer input.Hotkeys.clear()
+        std.sys.Stdio.write_out("Ctrl+Alt+D types today's date. Ctrl+Alt+Q quits.\n")?
+        while true {
+            match input.Hotkeys.next(1000)? {
+                .Some(TYPE_DATE) => type_date()?
+                .Some(QUIT) => break
+                _ => {}
+            }
+        }
+    }
+}
+
+fn type_date() needs { input.Keyboard, input.Listener, std.sys.Clock } fails { input.Error } {
+    // The user is still holding the hotkey, and Ctrl would turn the date into shortcuts.
+    while input.Listener.is_down(.Control) || input.Listener.is_down(.Alt) {
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    let now = std.time.format_rfc3339(std.sys.Clock.wall())
+    input.Keyboard.type_text(now[0..10].clone())?
+}

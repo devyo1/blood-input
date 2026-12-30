@@ -1,0 +1,52 @@
+/// Checks that `input` works on this computer. It presses F23 and F24, which programs ignore, and
+/// moves the pointer and puts it back.
+namespace examples.selfcheck
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, input.Native, input.Control, input.Watching } {
+        try {
+            check_listening()?
+            check_hotkey()?
+            check_pointer()?
+            std.sys.Stdio.eprintln("input works here")
+            0
+        } catch {
+            Wrong { what } => { std.sys.Stdio.eprintln("problem: $what"); 1 }
+            input.Error.Unsupported => { std.sys.Stdio.eprintln("input doesn't support this system yet"); 1 }
+            _ => { std.sys.Stdio.eprintln("the system refused the input"); 1 }
+        }
+    }
+}
+
+@derive(Eq, Show)
+struct Wrong { what: str }
+
+fn check_listening() needs { input.Keyboard, input.Listener } fails { Wrong, input.Error } {
+    input.Listener.start(.Keyboard)?
+    defer input.Listener.stop()
+    input.tap(.F24)?
+    let heard: Vec<input.Action> = []
+    while heard.len() < 2 {
+        let .Some(event) = input.Listener.next(2000)? else { fail Wrong { what: "F24 was sent but not heard" } }
+        if event.injected { heard.push(event.action) }
+    }
+    if heard != [.KeyDown { key: .F24, repeat: false }, .KeyUp { key: .F24 }] {
+        fail Wrong { what: "expected F24, heard ${heard[0]} and ${heard[1]}" }
+    }
+}
+
+fn check_hotkey() needs { input.Keyboard, input.Hotkeys } fails { Wrong, input.Error } {
+    input.Hotkeys.add(42, input.Hotkey { key: .F23 })?
+    defer input.Hotkeys.clear()
+    input.tap(.F23)?
+    if input.Hotkeys.next(2000)? != .Some(42) { fail Wrong { what: "the F23 hotkey didn't fire" } }
+}
+
+fn check_pointer() needs { input.Mouse } fails { Wrong, input.Error } {
+    let home = input.Mouse.position()?
+    input.Mouse.move_to(200, 200)?
+    input.Mouse.move_by(15, -5)?
+    let at = input.Mouse.position()?
+    input.Mouse.move_to(home.x, home.y)?
+    if at != (input.Point { x: 215, y: 195 }) { fail Wrong { what: "the pointer went to ${at.x}, ${at.y}" } }
+}

@@ -1,0 +1,153 @@
+namespace input
+
+@derive(Copy)
+@repr(C)
+priv struct RawEvent { kind: u32, code: u32, x: i32, y: i32, delta: i32, flags: u32, time_ms: u32 }
+
+@derive(Copy)
+@repr(C)
+priv struct RawRect { x: i32, y: i32, width: i32, height: i32 }
+
+/// The C functions in `native/`. Provide it next to the `Live` layers; you never call it yourself.
+pub shareable extern service Native {
+    fn key(code: u32, down: u32) -> i32 = "blood_input_key"
+    fn text(text: [u8]) -> i32 = "blood_input_text"
+    fn mouse_move_to(x: i32, y: i32) -> i32 = "blood_input_mouse_move_to"
+    fn mouse_move_by(dx: i32, dy: i32) -> i32 = "blood_input_mouse_move_by"
+    fn mouse_button(button: u32, down: u32) -> i32 = "blood_input_mouse_button"
+    fn mouse_scroll(delta_x: i32, delta_y: i32) -> i32 = "blood_input_mouse_scroll"
+    fn mouse_position(mut out: RawRect) -> i32 = "blood_input_mouse_position"
+    fn screen(mut out: RawRect) -> i32 = "blood_input_screen"
+    fn key_is_down(code: u32) -> i32 = "blood_input_key_is_down"
+    fn listen_start(watch: u32) -> i32 = "blood_input_listen_start"
+    fn listen_next(mut out: RawEvent, timeout_ms: u32) -> i32 = "blood_input_listen_next"
+    fn listen_stop() -> i32 = "blood_input_listen_stop"
+    fn listen_dropped() -> u64 = "blood_input_listen_dropped"
+    fn hotkey_add(id: u32, modifiers: u32, code: u32) -> i32 = "blood_input_hotkey_add"
+    fn hotkey_remove(id: u32) -> i32 = "blood_input_hotkey_remove"
+    fn hotkey_next(mut id: u32, timeout_ms: u32) -> i32 = "blood_input_hotkey_next"
+    fn hotkey_stop() -> i32 = "blood_input_hotkey_stop"
+}
+
+// Status codes shared with native/blood_input.h.
+priv const TIMEOUT: i32 = -5
+priv const NOT_RUNNING: i32 = -4
+
+priv fn check(status: i32, invalid: str) fails { Error } {
+    match status {
+        0 => {}
+        -1 => fail .Unsupported
+        -2 => fail .Invalid { message: invalid.clone() }
+        -3 => fail .AlreadyListening
+        -4 => fail .NotListening
+        -6 => fail .Blocked
+        -7 => fail .HotkeyTaken
+        _ => fail .System { code: status }
+    }
+}
+
+priv fn button_code(button: Button) -> u32 {
+    match button { .Left => 1, .Right => 2, .Middle => 3, .Back => 4, .Forward => 5 }
+}
+
+priv fn button_from_code(code: u32) -> Button {
+    match code { 1 => .Left, 2 => .Right, 3 => .Middle, 4 => .Back, _ => .Forward }
+}
+
+priv fn decode_event(raw: RawEvent) -> Event {
+    let at = Point { x: raw.x, y: raw.y }
+    let action: Action = match raw.kind {
+        1 => .KeyDown { key: Key.from_code(raw.code), repeat: (raw.flags & 2) != 0 },
+        2 => .KeyUp { key: Key.from_code(raw.code) },
+        4 => .ButtonDown { button: button_from_code(raw.code), at },
+        5 => .ButtonUp { button: button_from_code(raw.code), at },
+        6 => .Scroll { dx: 0, dy: raw.delta, at },
+        7 => .Scroll { dx: raw.delta, dy: 0, at },
+        _ => .MouseMove { at },
+    }
+    Event { action, injected: (raw.flags & 1) != 0, time_ms: raw.time_ms }
+}
+
+/// The real keyboard.
+pub layer Keyboard.Live: Keyboard needs { Native } {
+    fn press(key: Key) fails { Error } { check(Native.key(key.code(), 1), "this key cannot be sent")? }
+    fn release(key: Key) fails { Error } { check(Native.key(key.code(), 0), "this key cannot be sent")? }
+    fn type_text(text: str) fails { Error } {
+        check(Native.text(text), "text must be at most 1 MiB")?
+    }
+}
+
+/// The real mouse.
+pub layer Mouse.Live: Mouse needs { Native } {
+    fn move_to(x: i32, y: i32) fails { Error } { check(Native.mouse_move_to(x, y), "position")? }
+    fn move_by(dx: i32, dy: i32) fails { Error } { check(Native.mouse_move_by(dx, dy), "distance")? }
+    fn press(button: Button) fails { Error } { check(Native.mouse_button(button_code(button), 1), "button")? }
+    fn release(button: Button) fails { Error } { check(Native.mouse_button(button_code(button), 0), "button")? }
+    fn scroll(dx: i32, dy: i32) fails { Error } {
+        check_scroll(notches(dx), notches(dy))?
+        check(Native.mouse_scroll(notches(dx), notches(dy)), "scroll")?
+    }
+    fn scroll_fine(dx: i32, dy: i32) fails { Error } {
+        check_scroll(dx, dy)?
+        check(Native.mouse_scroll(dx, dy), "scroll")?
+    }
+    fn position() -> Point fails { Error } {
+        let raw = RawRect { x: 0, y: 0, width: 0, height: 0 }
+        check(Native.mouse_position(mut raw), "position")?
+        Point { x: raw.x, y: raw.y }
+    }
+    fn screen() -> Rect fails { Error } {
+        let raw = RawRect { x: 0, y: 0, width: 0, height: 0 }
+        check(Native.screen(mut raw), "screen")?
+        Rect { x: raw.x, y: raw.y, width: raw.width, height: raw.height }
+    }
+}
+
+/// Watches the real keyboard and mouse.
+pub layer Listener.Live: Listener needs { Native } {
+    fn start(watch: Watch) fails { Error } {
+        let bits: u32 = match watch { .Keyboard => 1, .Mouse => 2, .All => 3 }
+        check(Native.listen_start(bits), "watch")?
+    }
+    fn next(timeout_ms: u32) -> Option<Event> fails { Error } {
+        let raw = RawEvent { kind: 0, code: 0, x: 0, y: 0, delta: 0, flags: 0, time_ms: 0 }
+        let status = Native.listen_next(mut raw, timeout_ms)
+        if status == TIMEOUT { return .None }
+        check(status, "timeout")?
+        .Some(decode_event(raw))
+    }
+    fn stop() { let _ = Native.listen_stop() }
+    fn is_down(key: Key) -> bool { Native.key_is_down(key.code()) > 0 }
+    fn dropped() -> u64 { Native.listen_dropped() }
+}
+
+/// Real system-wide hotkeys.
+pub layer Hotkeys.Live: Hotkeys needs { Native } {
+    fn add(id: u32, hotkey: Hotkey) fails { Error } {
+        check_hotkey_id(id)?
+        let bits: u32 = 0
+        if hotkey.alt { bits += 1 }
+        if hotkey.control { bits += 2 }
+        if hotkey.shift { bits += 4 }
+        if hotkey.meta { bits += 8 }
+        check(Native.hotkey_add(id, bits, hotkey.key.code()), "this key cannot be a hotkey")?
+    }
+    fn remove(id: u32) fails { Error } {
+        let status = Native.hotkey_remove(id)
+        check(if status == NOT_RUNNING { -2i32 } else { status }, NO_SUCH_HOTKEY)?
+    }
+    fn next(timeout_ms: u32) -> Option<u32> fails { Error } {
+        let id: u32 = 0
+        let status = Native.hotkey_next(mut id, timeout_ms)
+        if status == TIMEOUT || status == NOT_RUNNING { return .None }
+        check(status, "timeout")?
+        .Some(id)
+    }
+    fn clear() { let _ = Native.hotkey_stop() }
+}
+
+/// Real sending: `provide { input.Native, input.Control } { ... }`.
+pub layer Control = { Keyboard.Live, Mouse.Live }
+
+/// Real watching: `provide { input.Native, input.Watching } { ... }`.
+pub layer Watching = { Listener.Live, Hotkeys.Live }

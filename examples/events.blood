@@ -1,0 +1,19 @@
+/// Prints clicks and scrolls for ten seconds. It never asks for the keyboard.
+namespace examples.events
+
+pub fn main() fails { input.Error, std.sys.IoError } {
+    provide { std.sys.Host, input.Native, input.Watching } {
+        input.Listener.start(.Mouse)?
+        defer input.Listener.stop()
+        std.sys.Stdio.write_out("Watching mouse clicks and scrolling for 10 seconds.\n")?
+        let end = std.sys.Clock.now() + 10000000000
+        while std.sys.Clock.now() < end {
+            if input.Listener.next(100)? is .Some(event) {
+                match event.action {
+                    .MouseMove { .. } => {}
+                    _ => std.sys.Stdio.write_out("${event.action}\n")?
+                }
+            }
+        }
+    }
+}
