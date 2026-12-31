@@ -2,6 +2,8 @@
 
 # blood-input
 
+[![BloodPkg](https://bloodpkg.org/badge/devyo1/blood-input.svg)](https://bloodpkg.org/pkg/devyo1/blood-input/)
+
 Control the keyboard, mouse and windows from [Blood](https://blood-lang.org).
 
 ```rust
